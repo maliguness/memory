@@ -20,6 +20,9 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     private var isClosing = false
     /// The system ended the session because of a close sent from the panel; the panel stayed open.
     private var outlivedSession = false
+    /// Uptime of the opening, and of the press on the item that closed the panel.
+    private var openedAt: TimeInterval = 0
+    private var closingPress: TimeInterval?
 
     /// Borderless, yet able to take keys for search, naming and Escape.
     private final class MenuPanel: NSPanel {
@@ -123,6 +126,10 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
             Task { close() }
             return
         }
+        if reopensWithClosingPress {
+            Task { statusItem.expandedInterfaceSession?.cancel() }
+            return
+        }
         setSelected(false)
         show()
     }
@@ -141,7 +148,7 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         // A short wait, so that a system session can take the same click.
         Task {
             try? await Task.sleep(for: .milliseconds(80))
-            guard !usesSession, statusItem?.expandedInterfaceSession == nil else { return }
+            guard !usesSession, statusItem?.expandedInterfaceSession == nil, !reopensWithClosingPress else { return }
             if isOpen {
                 close()
             } else {
@@ -210,7 +217,9 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         generation += 1
         let window = panel ?? makePanel()
         panel = window
+        if !isOpen { openedAt = ProcessInfo.processInfo.systemUptime }
         isOpen = true
+        closingPress = nil
         isClosing = false
         outlivedSession = false
         monitor.preparePanel()
@@ -265,6 +274,23 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
 
     // MARK: Dismissal and keys
 
+    /// The press that closed the panel must not open it again.
+    private var reopensWithClosingPress: Bool {
+        closingPress.map { ProcessInfo.processInfo.systemUptime - $0 < 0.4 } == true
+    }
+
+    /// Any press outside closes the panel, and so does one on the item, which the system leaves to us.
+    /// The time is the event's own: CGEventSource still reports the press before this one here.
+    private func pressed(at time: TimeInterval, onItem: Bool) {
+        guard isOpen else { return }
+        if onItem {
+            // The press that opened the panel may arrive only now.
+            guard time > openedAt else { return }
+            closingPress = time
+        }
+        close()
+    }
+
     private var pointerIsOnStatusItem: Bool {
         guard let button = statusItem?.button, let window = button.window else { return false }
         let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
@@ -272,7 +298,7 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        // A click on the item itself is the system's to handle.
+        // A press on the item is handled where it arrives.
         guard !pointerIsOnStatusItem else { return }
         guard monitor.holdsPanel else { close(); return }
         // While the close is under way, the application may need the keys for its own save question.
@@ -289,12 +315,23 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     private func installMonitors() {
         removeMonitors()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] _ in
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            let time = event.timestamp
             MainActor.assumeIsolated {
-                if let self, !self.pointerIsOnStatusItem { self.close() }
+                if let self { self.pressed(at: time, onItem: self.pointerIsOnStatusItem) }
             }
         }) {
             monitors.append(global)
+        }
+        // The item's own window, should the click arrive in this process.
+        if let local = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
+            let time = event.timestamp
+            MainActor.assumeIsolated {
+                if let self, self.pointerIsOnStatusItem { self.pressed(at: time, onItem: true) }
+            }
+            return event
+        }) {
+            monitors.append(local)
         }
         if let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
@@ -435,6 +472,25 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         close()
         guard await waitFor({ panel?.isVisible == false }) else { fail("panel no longer closes after a quit") }
         print("PASS the panel still closes on request after a quit")
+
+        // A second press on the item closes the panel, and letting go does not open it again.
+        let uptime = { ProcessInfo.processInfo.systemUptime }
+        usesSession = false
+        let opening = uptime()
+        try? await Task.sleep(for: .milliseconds(20))
+        show()
+        pressed(at: opening, onItem: true)
+        guard isOpen else { fail("the opening press closed the panel") }
+        try? await Task.sleep(for: .milliseconds(200))
+        pressed(at: uptime(), onItem: true)
+        guard !isOpen else { fail("a second press on the item left the panel open") }
+        buttonPressed()
+        try? await Task.sleep(for: .milliseconds(600))
+        guard !isOpen, panel?.isVisible == false else { fail("the closing press opened the panel again") }
+        buttonPressed()
+        guard await waitFor({ isOpen }) else { fail("a third press did not open the panel") }
+        close()
+        print("PASS pressing the item opens and closes the panel in turn")
         exit(0)
     }
     #endif
