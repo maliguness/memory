@@ -121,7 +121,7 @@ struct MenuStatusChange {
     }
 }
 
-/// The hottest processor or graphics core, in °C, from the system management controller. No root. macOS has
+/// The mean over the processor and graphics cores at work, in °C, from the system management controller. No root. macOS has
 /// no public call for this and the sensors are not documented, so where none answers there is no number.
 /// The HID sensors named "PMU tdie" are not used: they stay near 60 °C while the cores pass 100 °C.
 final class ChipTemperature: @unchecked Sendable {
@@ -160,12 +160,14 @@ final class ChipTemperature: @unchecked Sendable {
             prepared = true
             prepare()
         }
-        return Self.hottest(sensors.compactMap { value(of: $0, size: 4) }.map { Double(Float(bitPattern: $0)) })
+        return Self.average(sensors.compactMap { value(of: $0, size: 4) }.map { Double(Float(bitPattern: $0)) })
     }
 
-    /// A performance core that is switched off answers with a few degrees; the maximum passes over it.
-    static func hottest(_ values: [Double]) -> Double? {
-        values.filter { $0 > 0 && $0 < 150 }.max()
+    /// Not the hottest: one core waking for a moment moves that by 20 °C while the rest of the chip stays put.
+    /// A core that is switched off answers with less than 10 and is left out.
+    static func average(_ values: [Double]) -> Double? {
+        let awake = values.filter { $0 > 15 && $0 < 150 }
+        return awake.isEmpty ? nil : awake.reduce(0, +) / Double(awake.count)
     }
 
     /// Performance cores (Tp), efficiency cores (Te) and graphics (Tg). Not Tf: on an M2 Pro one of those

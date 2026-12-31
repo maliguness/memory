@@ -898,8 +898,8 @@ struct Verify {
         try check(usedDelta < 128 * MiB && compressedDelta < 64 * MiB && swapDelta < 32 * MiB,
                   "native RAM, compressor and swap agree with bracketed samples and sampling tolerances")
 
-        try check(ChipTemperature.hottest([-10, 0, 58.5, 101.7, 900, .nan]) == 101.7 && ChipTemperature.hottest([0]) == nil,
-                  "the hottest plausible core is shown, and no number when none answers")
+        try check(ChipTemperature.average([-10, 0, 8.4, 50, 60, 85, 900, .nan]) == 65 && ChipTemperature.average([0, 8.4]) == nil,
+                  "the mean of the cores at work is shown, and no number when none answers")
         try check(["Tp1K", "Te06", "Tg0j"].allSatisfy { ChipTemperature.isCore(ChipTemperature.code($0)) }
                       && !["Tf04", "TB0T", "TPD0", "PSTR"].contains { ChipTemperature.isCore(ChipTemperature.code($0)) },
                   "battery and power-management sensors are not taken for cores")
