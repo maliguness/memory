@@ -27,6 +27,14 @@ enum PanelFormat {
     static func cpu(_ value: Double) -> String {
         "%" + value.formatted(.number.precision(.fractionLength(1)).locale(locale))
     }
+
+    /// The version in an app's own Info.plist, as shown or as read out. nil when it does not say.
+    static func version(_ info: [String: Any]?, spoken: Bool = false) -> String? {
+        guard let version = info?["CFBundleShortVersionString"] as? String else { return nil }
+        let build = info?["CFBundleVersion"] as? String
+        return spoken ? "Memory sürümü \(version)" + (build.map { ", yapı \($0)" } ?? "")
+            : "Sürüm \(version)" + (build.map { " (\($0))" } ?? "")
+    }
 }
 
 extension Confidence {
@@ -121,13 +129,73 @@ struct PanelIdentity: Hashable {
     var confidence: Confidence
     /// Only where it tells apart two that would read the same.
     var portHint: Int? = nil
+    /// Only for what a Claude Code session left behind.
+    var leftover: PanelLeftover? = nil
 
-    /// The short line under a name: project, port and what started it.
+    /// The short line under a name: project, port and what started it, or what became of that.
     var context: String? {
         let starter = portHint == nil && startedBy != "Siz" && startedBy != owner
             ? startedBy.map { "\($0) başlattı" } : nil
-        let parts = [project.map { "\($0) projesi" }, portHint.map { "port \($0)" }, starter].compactMap { $0 }
+        let parts = [project.map { "\($0) projesi" }, portHint.map { "port \($0)" }, leftover?.label ?? starter]
+            .compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// The same under a name of the user's own, which says that instead; a leftover still says what it is.
+    func line(isUserNamed: Bool) -> String? {
+        guard isUserNamed else { return context }
+        return [userNameMarker, leftover?.label].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// How something a Claude Code session started came to be under no session any more. Likely, never
+/// certain: so none of it reads as safe to close, and every close says what is not known.
+enum PanelLeftover: Hashable {
+    /// The Claude Code process that started it is gone. Which session that was cannot be told.
+    case orphaned
+    /// The session is still open. Its name as the panel shows it, to be shown only; nil when not known.
+    case detached(session: String?)
+
+    static let groupName = "Claude oturumlarından kalanlar"
+    static let purpose = "Bir Claude Code oturumunun başlattığı, artık hiçbir oturumun altında olmayan süreçler."
+    static let effect = "Süreçler tek tek ele alınır."
+    static let reason = "Bir Claude Code oturumundan kalmış görünüyorlar; gerekli olup olmadıkları bilinmiyor."
+
+    /// Said on the open card.
+    static func note(isLocked: Bool) -> String {
+        isLocked ? "Bu süreçler korunuyor; Memory’den kapatılamaz."
+            : "Bir Claude Code oturumundan kalmış görünüyorlar. Tek tek inceleyip kapatabilirsiniz; toplu kapatma yok."
+    }
+
+    /// Under the name of a row.
+    var label: String {
+        switch self {
+        case .orphaned: "Başlatanı kapandı"
+        case .detached(let session): "Oturumu açık, bağı koptu" + (session.map { " · \($0)" } ?? "")
+        }
+    }
+
+    /// On the detail screen.
+    var detail: String {
+        switch self {
+        case .orphaned: "Bunu başlatan Claude Code süreci artık çalışmıyor. Hangi oturum olduğu bilinmiyor."
+        case .detached(let session):
+            Self.name(session) + " hâlâ açık, ama bu süreç artık onun altında değil. "
+                + "Kapatırsanız o oturumun işi etkilenebilir."
+        }
+    }
+
+    /// What a close may touch, in its confirmation too.
+    var dependency: String {
+        switch self {
+        case .orphaned:
+            "Başlatan Claude Code süreci artık çalışmıyor; başka bir işin buna bağlı olup olmadığı bilinmiyor."
+        case .detached(let session): Self.name(session) + " hâlâ açık; bu süreç onun işi olabilir."
+        }
+    }
+
+    private static func name(_ session: String?) -> String {
+        session.map { "“\($0)” oturumu" } ?? "Başlatan oturum"
     }
 }
 
@@ -154,6 +222,19 @@ struct PanelSubject: Hashable {
 
 let userNameMarker = "Sizin verdiğiniz ad"
 
+/// Memory that has kept rising for a while. An observation to read: no judgement, order or close uses it.
+struct PanelGrowth: Hashable {
+    let rise: UInt64
+    /// Awake time over which it rose.
+    let seconds: Double
+
+    /// In whole five minutes, and from 55 minutes on an hour, which is as far back as is looked.
+    var text: String {
+        let minutes = Int(seconds / 300) * 5
+        return "Son \(minutes < 55 ? "\(minutes) dakikada" : "1 saatte") +\(PanelFormat.memory(rise)), hâlâ büyüyor"
+    }
+}
+
 struct PanelProcess: Identifiable {
     let id: ProcessIdentity
     var name: String
@@ -172,6 +253,7 @@ struct PanelProcess: Identifiable {
     /// Shown as a warning in the confirmation: work seen right now.
     var activeReason: String? = nil
     var activity: PanelActivity? = nil
+    var growth: PanelGrowth? = nil
     var isBackground = false
     var isUserNamed = false
     var causesProtection = false
@@ -219,6 +301,14 @@ struct PanelGroup: Identifiable {
         let all = allProcesses
         return all.count == 1 ? all.first : nil
     }
+
+    /// Said on the card too, because cards start closed.
+    var growthNote: String? {
+        if let single { return single.growth?.text }
+        let rises = allProcesses.compactMap(\.growth?.rise)
+        guard let most = rises.max() else { return nil }
+        return "\(rises.count) süreç büyüyor · \(rises.count > 1 ? "en çok " : "")+\(PanelFormat.memory(most))"
+    }
 }
 
 enum PanelTarget: Hashable {
@@ -245,10 +335,17 @@ struct TargetInfo: Identifiable {
     /// Only for a target that is one process.
     let technical: PanelProcess?
     var isPassive = false
+    var growthNote: String? = nil
 
     var id: PanelTarget { target }
     /// A session holds more than the process a close is sent to: a figure for that process says so.
     var isMainProcessOnly: Bool { (technical?.session?.total.count ?? 0) > 1 }
+    /// Under the effect on the detail screen: what a close may touch, or for the leftovers' card,
+    /// which has no close, what is not known of them.
+    var effectNote: String? {
+        if quit != nil { return dependency }
+        return target == .group(PanelBuilder.leftoverGroupID) ? reason : nil
+    }
 }
 
 /// What a confirmation has to warn about. Read when it is asked, and again when it is answered.
@@ -408,7 +505,8 @@ struct PanelData {
                           suitability: group.suitability, reason: group.reason, identity: group.identity,
                           isUserNamed: group.isUserNamed, activity: group.activity, quit: group.quit,
                           dependency: group.dependency, activeReason: group.activeReason, nameKey: group.nameKey,
-                          subject: group.subject, technical: nil, isPassive: group.isPassive)
+                          subject: group.subject, technical: nil, isPassive: group.isPassive,
+                          growthNote: group.growthNote)
     }
 
     /// The gain of a process is its own memory only: what it started may stay open.
@@ -417,7 +515,8 @@ struct PanelData {
                    suitability: process.suitability, reason: process.reason, identity: process.identity,
                    isUserNamed: process.isUserNamed, activity: process.activity, quit: process.quit,
                    dependency: process.dependency, activeReason: process.activeReason, nameKey: process.nameKey,
-                   subject: process.subject, technical: process, isPassive: process.isPassive)
+                   subject: process.subject, technical: process, isPassive: process.isPassive,
+                   growthNote: process.growth?.text)
     }
 }
 

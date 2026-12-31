@@ -461,5 +461,317 @@ extension Verify {
         state.detail = .process(PanelFixtures.identity(9_999))
         state.update(data)
         try check(state.detail == nil, "panel state: a detail whose process is gone is left")
+
+        try check(PanelState().tab == .applications, "panel state: the first opening shows the applications")
+        state.tab = .suggestions
+        state.detail = safe.target
+        state.requestQuit(safe)
+        state.showsSettings = true
+        state.showsBackground = true
+        state.showsSearch = true
+        state.search = "50"
+        state.showsSmallSafe = true
+        state.showsAllReview = true
+        state.expandedGroups = ["x"]
+        state.collapsed = [PanelFixtures.identity(101)]
+        state.scrollTarget = "x"
+        state.notice = PanelNotice(text: "x")
+        state.returnHome()
+        try check(state.tab == .applications && state.detail == nil && state.pending == nil
+                    && !state.showsSettings && !state.showsBackground && !state.showsSearch && state.search.isEmpty
+                    && !state.showsSmallSafe && !state.showsAllReview && state.expandedGroups.isEmpty
+                    && state.collapsed.isEmpty && state.scrollTarget == nil && state.notice != nil,
+                  "panel state: reopening starts on the applications list and keeps the notice")
+    }
+
+    /// The line on Uygulamalar that says what Öneriler holds.
+    @MainActor
+    static func panelSummaryTests() throws {
+        typealias F = PanelFixtures
+        let state = PanelState()
+        func summary(_ scene: F.Scene, _ pressure: Pressure) -> String? {
+            state.memory = SystemMemory(total: 1, used: 1, compressed: 0, swap: 0, pressure: pressure)
+            state.update(PanelBuilder.build(scene.input()))
+            return state.suggestionSummary
+        }
+        let scene = F.scene()
+        // 401 runs in Claude Desktop, so nothing can close it; 301 is a Terminal session that can be closed.
+        func idle(_ pid: pid_t, _ origin: SessionOrigin) -> F.Scene {
+            var changed = scene
+            let row = scene.sample.allProcesses.first { $0.id.pid == pid }!
+            changed.sessions = SessionSnapshot(
+                sessions: scene.sessions.sessions.filter { $0.id != row.id }
+                    + [F.session([row], title: nil, project: nil, state: .idle, origin: origin)],
+                shared: [], detached: [])
+            return changed
+        }
+        let withIdle = idle(401, .desktop)
+        try check(state.suggestionSummary == nil && summary(scene, .normal) == nil,
+                  "panel summary: without data or with nothing to show there is no line")
+        try check(summary(withIdle, .normal) == "1 boşta Claude oturumu",
+                  "panel summary: an idle session is counted under any pressure, candidates are not")
+        try check(summary(idle(301, .terminal), .normal) == nil,
+                  "panel summary: an idle session that has a close of its own is not listed as idle")
+        try check(summary(scene, .warning) == "4 aday" && summary(withIdle, .warning) == "4 aday · 1 boşta Claude oturumu",
+                  "panel summary: under raised pressure candidates come first, then idle sessions")
+
+        try check(summary(F.crowded(), .critical) == "15 aday", "panel summary: folded candidates are counted")
+        let sections = state.sections
+        try check([sections.review, sections.moreReview, sections.safe, sections.smallSafe].map(\.count).reduce(0, +) == 15,
+                  "panel summary: the number is what the Öneriler tab holds, listed and folded")
+
+        var small = F.crowded()
+        small.ranked = [821, 828].map { pid in
+            F.ranked(small.sample.allProcesses.first { $0.id.pid == pid_t(pid) }!, .review, "x")
+        }
+        try check(summary(small, .warning) == "2 küçük aday", "panel summary: only small candidates are called small")
+        var excluded = scene
+        excluded.ranked = scene.ranked.map { ($0.target, Assessment(tier: .excluded, reason: "x", safety: 0,
+                                                                    gainCeiling: nil)) }
+        try check(summary(excluded, .warning) == nil, "panel summary: what is excluded makes no line")
+    }
+
+    static func panelGrowthTests() throws {
+        typealias F = PanelFixtures
+        let now = SuspendingClock.now
+        /// A process whose memory went evenly between two levels, in megabytes, over the minutes up to now.
+        func observed(_ minutes: Int, from first: UInt64, to last: UInt64) -> ProcessActivity {
+            func ago(_ minutes: Int) -> SuspendingClock.Instant { now.advanced(by: .seconds(-60 * minutes)) }
+            var activity = ProcessActivity(firstSeen: ago(minutes + 10))
+            for minute in stride(from: 0, through: minutes, by: 5) {
+                let level = first + (last - first) * UInt64(minute) / UInt64(minutes)
+                activity.add(ProcessCounters(footprint: level * F.megabyte, cpu: 0, diskRead: 0, diskWrite: 0),
+                             at: ago(minutes - minute))
+            }
+            return activity
+        }
+        func build(_ scene: F.Scene, _ activity: [pid_t: ProcessActivity]) -> PanelData {
+            var input = scene.input { activity[$0.pid] }
+            input.now = now
+            return PanelBuilder.build(input)
+        }
+        func info(_ data: PanelData, _ pid: pid_t) -> TargetInfo { data.info(.process(F.identity(pid)))! }
+        func card(_ data: PanelData, _ pid: pid_t) -> PanelGroup { data.group(of: .process(F.identity(pid)))! }
+
+        // 500 holds 690 MB. Its card has two processes.
+        let scene = F.scene()
+        let hour = build(scene, [500: observed(60, from: 90, to: 690)])
+        try check(info(hour, 500).technical?.growth == PanelGrowth(rise: 600 * F.megabyte, seconds: 3_600)
+                    && info(hour, 500).growthNote == "Son 1 saatte +600 MB, hâlâ büyüyor",
+                  "panel growth: a process that kept growing says by how much and since when")
+        try check(info(build(scene, [500: observed(35, from: 400, to: 690)]), 500).growthNote
+                    == "Son 35 dakikada +290 MB, hâlâ büyüyor",
+                  "panel growth: what was watched for less than an hour says so")
+        func text(_ minutes: Double) -> String { PanelGrowth(rise: 1_229 * F.megabyte, seconds: minutes * 60).text }
+        try check(text(34.9) == "Son 30 dakikada +1,2 GB, hâlâ büyüyor" && text(54.9).hasPrefix("Son 50 dakikada ")
+                    && text(55) == "Son 1 saatte +1,2 GB, hâlâ büyüyor" && text(65) == text(55),
+                  "panel growth: time is rounded down to five minutes and never reads as more than an hour")
+        try check(card(hour, 500).growthNote == "1 süreç büyüyor · +600 MB"
+                    && hour.info(for: card(hour, 500)).growthNote == card(hour, 500).growthNote
+                    && info(hour, 501).growthNote == nil
+                    && hour.groups.filter { $0.growthNote != nil }.map(\.id) == [card(hour, 500).id],
+                  "panel growth: its card says that one process grows, and no other card does")
+
+        // The same card with two more, and a program on its own.
+        var family = scene
+        family.sample = F.sample(scene.sample.rows, background: scene.sample.background + [
+            F.row(F.record(502, 500, "/opt/homebrew/bin/node", 1_330), quits: true),
+            F.row(F.record(503, 500, "/opt/homebrew/bin/node", 400), quits: true),
+            F.row(F.record(510, 1, "/opt/homebrew/bin/node", 1_330), quits: true)])
+        family.infos[510] = F.info(.node, .script, "Node.js betiği")
+        let several = build(family, [500: observed(60, from: 90, to: 690), 502: observed(60, from: 100, to: 1_330),
+                                     503: observed(60, from: 100, to: 400), 510: observed(60, from: 100, to: 1_330)])
+        try check(card(several, 500).growthNote == "3 süreç büyüyor · en çok +1,2 GB"
+                    && several.info(for: card(several, 500)).growthNote == card(several, 500).growthNote,
+                  "panel growth: a card with several growing says how many and the most")
+        try check(card(several, 510).growthNote == "Son 1 saatte +1,2 GB, hâlâ büyüyor"
+                    && several.info(for: card(several, 510)).growthNote == card(several, 510).growthNote,
+                  "panel growth: a card that is one process says what the process says")
+
+        // A session, an app's main process and a candidate: the same Mac, once growing and once level.
+        let levels: [pid_t: UInt64] = [201: 540, 500: 690, 700: 1_450, 701: 830]
+        let growing = build(scene, levels.mapValues { observed(60, from: 100, to: $0) })
+        let level = build(scene, levels.mapValues { observed(60, from: $0, to: $0) })
+        try check(levels.keys.allSatisfy { info(growing, $0).growthNote != nil && info(level, $0).growthNote == nil }
+                    && card(growing, 201).growthNote == "1 süreç büyüyor · +440 MB",
+                  "panel growth: sessions and apps carry it too, and level memory is not growth")
+        let judged = zip(growing.groups.flatMap(\.allProcesses), level.groups.flatMap(\.allProcesses))
+        try check(judged.allSatisfy { a, b in
+            a.id == b.id && a.suitability == b.suitability && a.reason == b.reason && a.quit == b.quit
+                && a.isPassive == b.isPassive && a.activity == b.activity
+                && QuitRisk(info(growing, a.pid), inFront: false) == QuitRisk(info(level, b.pid), inFront: false)
+        } && zip(growing.groups, level.groups).allSatisfy { a, b in
+            a.id == b.id && a.suitability == b.suitability && a.reason == b.reason && a.quit == b.quit
+                && QuitRisk(growing.info(for: a), inFront: false) == QuitRisk(level.info(for: b), inFront: false)
+        }, "panel growth: it changes no judgement, no target and no warning")
+        try check(!growing.suggestions.isEmpty
+                    && growing.suggestions.map(\.target) == level.suggestions.map(\.target)
+                    && growing.suggestions.map(\.suitability) == level.suggestions.map(\.suitability)
+                    && growing.suggestions.map(\.reason) == level.suggestions.map(\.reason)
+                    && growing.suggestions.map(\.isSmall) == level.suggestions.map(\.isSmall)
+                    && growing.sortedCards.map(\.id) == level.sortedCards.map(\.id),
+                  "panel growth: it changes neither the suggestions nor any order")
+    }
+
+    @MainActor
+    static func panelLeftoverTests() async throws {
+        typealias F = PanelFixtures
+        let scene = F.leftovers()
+        let data = PanelBuilder.build(scene.input())
+        func card(_ data: PanelData) -> PanelGroup? { data.groups.first { $0.id == PanelBuilder.leftoverGroupID } }
+        func process(_ data: PanelData, _ pid: pid_t) -> PanelProcess {
+            data.info(.process(F.identity(pid)))!.technical!
+        }
+        func line(_ process: PanelProcess) -> String? { process.identity.line(isUserNamed: process.isUserNamed) }
+        /// The scene with some of its leftovers only.
+        func keeping(_ pids: Set<pid_t>) -> F.Scene {
+            var scene = scene
+            scene.sessions = SessionSnapshot(sessions: scene.sessions.sessions, shared: [],
+                                             detached: scene.sessions.detached.filter { pids.contains($0.record.identity.pid) })
+            return scene
+        }
+
+        guard let group = card(data) else { throw VerificationFailure(description: "panel leftover: no card") }
+        try check(group.processes.map(\.pid) == [850, 853, 854, 852] && group.processes[0].children.map(\.pid) == [851]
+                    && group.allProcesses.count == 5,
+                  "panel leftover: the card nests its processes, first those whose starter is gone, larger ones first")
+        try check(data.group(of: .process(F.identity(702)))?.name == "Safari"
+                    && process(data, 702).identity.leftover == nil,
+                  "panel leftover: what an open app holds stays on the app's card")
+        let listed = data.groups.flatMap(\.allProcesses)
+        try check(listed.count == scene.sample.allProcesses.count && Set(listed.map(\.id)).count == listed.count,
+                  "panel leftover: every process is still listed exactly once")
+        try check(card(PanelBuilder.build(F.scene().input())) == nil && card(PanelBuilder.build(keeping([702]).input())) == nil,
+                  "panel leftover: without any there is no card")
+
+        // Which session, and what it is called.
+        let key = NameKey.session(scene.sessions.sessions[0])!
+        let userName = "Benim panelim"
+        let renamed = PanelBuilder.build(scene.input(names: [key: userName]))
+        var closed = scene
+        closed.sessions = SessionSnapshot(sessions: Array(scene.sessions.sessions.dropFirst()), shared: [],
+                                          detached: scene.sessions.detached)
+        try check([850, 851, 853, 854].allSatisfy { process(data, $0).identity.leftover == .orphaned }
+                    && process(data, 852).identity.leftover == .detached(session: F.secretTitle)
+                    && process(renamed, 852).identity.leftover == .detached(session: userName)
+                    && process(PanelBuilder.build(closed.input()), 852).identity.leftover == .detached(session: nil),
+                  "panel leftover: an open session is named as the panel names it, and only where it is listed")
+
+        // What is said.
+        let orphaned = PanelLeftover.orphaned, named = PanelLeftover.detached(session: F.secretTitle)
+        let unnamed = PanelLeftover.detached(session: nil)
+        try check(orphaned.label == "Başlatanı kapandı" && unnamed.label == "Oturumu açık, bağı koptu"
+                    && named.label == "Oturumu açık, bağı koptu · " + F.secretTitle,
+                  "panel leftover: a row says whether the session is still open")
+        try check(orphaned.detail == "Bunu başlatan Claude Code süreci artık çalışmıyor. Hangi oturum olduğu bilinmiyor."
+                    && named.detail == "“\(F.secretTitle)” oturumu hâlâ açık, ama bu süreç artık onun altında değil. "
+                        + "Kapatırsanız o oturumun işi etkilenebilir."
+                    && named.dependency == "“\(F.secretTitle)” oturumu hâlâ açık; bu süreç onun işi olabilir."
+                    && unnamed.detail.hasPrefix("Başlatan oturum hâlâ açık, ama")
+                    && unnamed.dependency == "Başlatan oturum hâlâ açık; bu süreç onun işi olabilir.",
+                  "panel leftover: the detail and the close say what is known of the session")
+        try check([named, unnamed].allSatisfy {
+            $0.label != orphaned.label && $0.detail != orphaned.detail && $0.dependency != orphaned.dependency
+        }, "panel leftover: the two cases never read the same")
+        try check(data.info(for: group).effectNote == PanelLeftover.reason
+                    && data.info(.process(F.identity(850)))?.effectNote == orphaned.dependency
+                    && data.info(.process(F.identity(853)))?.effectNote == nil
+                    && data.groups.filter { $0.id != group.id && $0.quit == nil && $0.single == nil }
+                        .allSatisfy { data.info(for: $0).effectNote == nil },
+                  "panel leftover: the card's detail says that it is not known whether they are needed")
+        for shown in [data, renamed] {
+            let info = shown.info(for: card(shown)!)
+            let said = [orphaned.label, orphaned.detail, orphaned.dependency, line(process(shown, 850)),
+                        process(shown, 850).dependency, info.title, info.reason, info.identity.purpose,
+                        info.identity.effect, info.identity.context, PanelLeftover.note(isLocked: true),
+                        PanelLeftover.note(isLocked: false)].compactMap { $0 }
+            try check(said.count == 11 && said.allSatisfy { !$0.contains(F.secretTitle) && !$0.contains(userName) },
+                      "panel leftover: neither the card nor what a closed session left names a session")
+        }
+        try check(listed.allSatisfy { !$0.detail.text().contains(F.secretTitle) },
+                  "panel leftover: copied details carry no title")
+
+        // Beside the label the line keeps what it had.
+        var ports = scene
+        ports.infos[850] = F.info(.node, .devServer, "Yerel sunucu", ports: [3000])
+        ports.infos[852] = F.info(.node, .devServer, "Yerel sunucu", ports: [3001])
+        let told = PanelBuilder.build(ports.input())
+        try check(line(process(told, 850)) == "port 3000 · Başlatanı kapandı"
+                    && line(process(told, 852)) == "port 3001 · Oturumu açık, bağı koptu · " + F.secretTitle,
+                  "panel leftover: two of the same name are still told apart by their port")
+        ports.infos[850] = F.info(.node, .devServer, "Yerel sunucu", project: "Vitrin", launcher: "Claude Code")
+        try check(line(process(PanelBuilder.build(ports.input()), 850)) == "Vitrin projesi · Başlatanı kapandı",
+                  "panel leftover: the label takes the place of what started it and leaves the project")
+        var input = scene.input(names: [key: userName])
+        input.commandKey = { $0.identity.pid == 850 ? key : nil }
+        let own = process(PanelBuilder.build(input), 850)
+        try check(own.name == userName && line(own) == "Sizin verdiğiniz ad · Başlatanı kapandı",
+                  "panel leftover: a name of the user's own does not hide what it is")
+        let before = PanelBuilder.build(F.scene().input())
+        try check(before.groups.flatMap(\.allProcesses).allSatisfy {
+            $0.identity.line(isUserNamed: false) == $0.identity.context
+                && $0.identity.line(isUserNamed: true) == userNameMarker
+        } && line(process(before, 500)) == "Vitrin projesi · Terminal başlattı",
+                  "panel leftover: every other process keeps the line it had")
+
+        // What may be closed, and how it is judged.
+        let engine = Dictionary(uniqueKeysWithValues: scene.sample.allProcesses.map { ($0.id, $0) })
+        let offered = Set(scene.sample.allProcesses.compactMap(\.target?.identity)
+            + scene.sample.rows.compactMap(\.target?.identity))
+        try check(listed.compactMap(\.quit?.identity).allSatisfy(offered.contains)
+                    && group.allProcesses.allSatisfy { $0.quit == engine[$0.id]?.target },
+                  "panel leftover: only the sample's own quit targets are offered")
+        try check([853, 854].allSatisfy { (pid: pid_t) in
+            let shown = process(data, pid)
+            return shown.quit == nil && shown.suitability == .protected
+                && shown.reason == engine[shown.id]?.recommendation.reason
+        }, "panel leftover: what is protected stays so, for its own reason")
+        let sections = SuggestionSections(data.suggestions)
+        let suggestion = data.suggestions.first { $0.target == .process(F.identity(850)) }
+        try check(process(data, 850).suitability == .review && suggestion?.suitability == .review
+                    && process(data, 850).reason == "Arka planda ve sakin."
+                    && !(sections.safe + sections.smallSafe).contains { $0.id == suggestion?.id },
+                  "panel leftover: what the engine calls safe is only worth a look here")
+        try check(process(data, 852).suitability == .review && process(data, 852).quit != nil
+                    && !data.suggestions.contains { $0.target == .process(F.identity(852)) },
+                  "panel leftover: what may be an open session's work can be closed but is not suggested")
+
+        // The card itself closes nothing.
+        try check(group.quit == nil && !group.quitsAsApp && group.single == nil && group.showsCard
+                    && group.suitability == .review && data.info(for: group).quit == nil,
+                  "panel leftover: the card has no close of its own")
+        let alone = card(PanelBuilder.build(keeping([850]).input()))!
+        try check(alone.allProcesses.map(\.pid) == [850] && alone.single == nil && alone.name == PanelLeftover.groupName
+                    && PanelBuilder.build(keeping([850]).input()).info(for: alone).quit == nil,
+                  "panel leftover: nor with a single process on it")
+        try check(card(PanelBuilder.build(keeping([853, 854]).input()))?.suitability == .protected
+                    && PanelLeftover.note(isLocked: true) == "Bu süreçler korunuyor; Memory’den kapatılamaz.",
+                  "panel leftover: a card with nothing to close says that it is protected")
+
+        let state = PanelState()
+        var sent: [(target: QuitTarget, confirmed: Bool, force: Bool)] = []
+        state.actions.quit = { sent.append(($0, $1, $2)) }
+        state.update(data)
+        state.requestQuit(data.info(.process(F.identity(850)))!)
+        var asked: TargetInfo?
+        if case .quit(let info)? = state.pending?.kind { asked = info }
+        try check(sent.isEmpty && asked?.target == .process(F.identity(850)) && asked?.dependency == orphaned.dependency,
+                  "panel leftover: its close button only asks, and says what is not known")
+        await state.confirm()
+        try check(sent.count == 1 && sent[0].target == engine[F.identity(850)]?.target && sent[0].confirmed
+                    && !sent[0].force && state.pending == nil,
+                  "panel leftover: the confirmed close is one normal request for that process alone")
+    }
+
+    static func panelVersionTests() throws {
+        let full: [String: Any] = ["CFBundleShortVersionString": "1.2.0", "CFBundleVersion": "5"]
+        let unbuilt: [String: Any] = ["CFBundleShortVersionString": "1.2.0"]
+        try check(PanelFormat.version(full) == "Sürüm 1.2.0 (5)" && PanelFormat.version(unbuilt) == "Sürüm 1.2.0",
+                  "panel version: the settings say which version runs, and the build where it is known")
+        try check(PanelFormat.version(full, spoken: true) == "Memory sürümü 1.2.0, yapı 5"
+                    && PanelFormat.version(unbuilt, spoken: true) == "Memory sürümü 1.2.0",
+                  "panel version: it is read out in words")
+        try check(PanelFormat.version(nil) == nil && PanelFormat.version(["CFBundleVersion": "5"]) == nil,
+                  "panel version: without a version there is no line")
     }
 }

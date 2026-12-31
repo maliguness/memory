@@ -11,10 +11,15 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     private var statusItem: NSStatusItem?
     private var panel: MenuPanel?
     private var monitors: [Any] = []
+    private var status = MenuStatus(nil)
     private var generation = 0
     private var usesSession = false
     private var drawsSelection = false
     private var isOpen = false
+    /// Set while Memory itself ends the system session, as opposed to the system ending it.
+    private var isClosing = false
+    /// The system ended the session because of a close sent from the panel; the panel stayed open.
+    private var outlivedSession = false
 
     /// Borderless, yet able to take keys for search, naming and Escape.
     private final class MenuPanel: NSPanel {
@@ -42,12 +47,16 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         item.button?.action = #selector(buttonPressed)
         updateStatus()
 
-        monitor.statusChanged = { [weak self] in self?.updateStatus() }
+        monitor.statusChanged = { [weak self] status in
+            self?.status = status
+            self?.updateStatus()
+        }
         monitor.panel.heightChanged = { [weak self] in
             guard let self, let panel, isOpen else { return }
             positionPanel()
             panel.invalidateShadow()
         }
+        monitor.quitClosed = { [weak self] in self?.takeKeys() }
         monitor.start()
         #if MEMORY_UI_TEST
         Task { await runPanelSmokeTest() }
@@ -65,10 +74,9 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     /// Symbol and percentage as one template image, so that the menu bar picks the colour. Only the
     /// fallback path draws the selected capsule: `highlight(_:)` shows nothing on macOS 27.
     private func updateStatus() {
-        let label = monitor.memory?.percent.map { "\($0)%" } ?? "—"
-        statusItem?.button?.image = Self.statusImage(label: label, selected: drawsSelection)
-        statusItem?.button?.setAccessibilityLabel("Memory, bellek kullanımı \(label)")
-        statusItem?.button?.toolTip = "Memory · Bellek kullanımı \(label)"
+        statusItem?.button?.image = Self.statusImage(status, selected: drawsSelection)
+        statusItem?.button?.setAccessibilityLabel(status.accessibilityLabel)
+        statusItem?.button?.toolTip = status.toolTip
     }
 
     private func setSelected(_ selected: Bool) {
@@ -76,22 +84,30 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         updateStatus()
     }
 
-    private nonisolated static func statusImage(label: String, selected: Bool) -> NSImage {
-        let text = NSAttributedString(string: label, attributes: [
+    private nonisolated static func statusImage(_ status: MenuStatus, selected: Bool) -> NSImage {
+        let text = NSAttributedString(string: status.label, attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular), .foregroundColor: NSColor.black,
         ])
-        let symbol = NSImage(systemSymbolName: "memorychip", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
-        let symbolSize = symbol?.size ?? NSSize(width: 18, height: 14)
-        let size = NSSize(width: symbolSize.width + text.size().width + 12, height: 22)
+        func symbolImage(_ name: String) -> NSImage? {
+            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
+        }
+        // Every symbol sits in the space of the usual one, so that the item keeps its width.
+        let slot = symbolImage("memorychip")?.size ?? NSSize(width: 18, height: 14)
+        let symbol = symbolImage(status.symbol)
+        let natural = symbol?.size ?? slot
+        let scale = min(1, slot.width / natural.width, slot.height / natural.height)
+        let symbolSize = NSSize(width: natural.width * scale, height: natural.height * scale)
+        let size = NSSize(width: slot.width + text.size().width + 12, height: 22)
         let image = NSImage(size: size, flipped: false) { rect in
             if selected {
                 NSColor.black.withAlphaComponent(0.25).setFill()
                 NSBezierPath(roundedRect: rect, xRadius: rect.height / 2, yRadius: rect.height / 2).fill()
             }
-            symbol?.draw(in: NSRect(x: 4.5, y: (rect.height - symbolSize.height) / 2,
+            symbol?.draw(in: NSRect(x: 4.5 + (slot.width - symbolSize.width) / 2,
+                                    y: (rect.height - symbolSize.height) / 2,
                                     width: symbolSize.width, height: symbolSize.height))
-            text.draw(at: NSPoint(x: 4.5 + symbolSize.width + 3, y: (rect.height - text.size().height) / 2))
+            text.draw(at: NSPoint(x: 4.5 + slot.width + 3, y: (rect.height - text.size().height) / 2))
             return true
         }
         image.isTemplate = true
@@ -102,11 +118,22 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
 
     func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
         usesSession = true
+        if isOpen, outlivedSession {
+            // The item was clicked under a panel that is still open: that click closes it.
+            Task { close() }
+            return
+        }
         setSelected(false)
         show()
     }
 
     func statusItemDidEndExpandedInterfaceSession(_ statusItem: NSStatusItem, animated: Bool) {
+        if isOpen, !isClosing, monitor.holdsPanel, !pointerIsOnStatusItem {
+            outlivedSession = true
+            setSelected(true)
+            return
+        }
+        if outlivedSession { setSelected(false) }
         hide(animated: animated)
     }
 
@@ -126,6 +153,7 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
 
     private func close() {
         if let session = statusItem?.expandedInterfaceSession {
+            isClosing = true
             session.cancel()
         } else if isOpen {
             setSelected(false)
@@ -183,6 +211,8 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         let window = panel ?? makePanel()
         panel = window
         isOpen = true
+        isClosing = false
+        outlivedSession = false
         monitor.preparePanel()
         monitor.setPanelVisible(true)
         positionPanel()
@@ -195,6 +225,8 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
     private func hide(animated: Bool) {
         guard isOpen, let panel else { return }
         isOpen = false
+        isClosing = false
+        outlivedSession = false
         removeMonitors()
         monitor.panel.pending = nil
         let closing = generation
@@ -241,7 +273,17 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
 
     func windowDidResignKey(_ notification: Notification) {
         // A click on the item itself is the system's to handle.
-        if !pointerIsOnStatusItem { close() }
+        guard !pointerIsOnStatusItem else { return }
+        guard monitor.holdsPanel else { close(); return }
+        // While the close is under way, the application may need the keys for its own save question.
+        guard isOpen, !monitor.isQuitting else { return }
+        Task { takeKeys() }
+    }
+
+    /// Escape and search keep working in a panel that stayed open.
+    private func takeKeys() {
+        guard isOpen, let panel, !panel.isKeyWindow else { return }
+        panel.makeKey()
     }
 
     private func installMonitors() {
@@ -299,6 +341,8 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         }
 
         guard await waitFor({ monitor.memory?.percent != nil }),
+              status.percent != nil, status.percent == monitor.memory?.percent,
+              statusItem?.button?.accessibilityLabel() == status.accessibilityLabel,
               statusItem?.button?.accessibilityLabel()?.hasSuffix("%") == true,
               panel == nil, monitor.applications == nil, NSApp.activationPolicy() == .accessory else {
             fputs("FAIL menu status title or accessory activation policy\n", stderr)
@@ -348,6 +392,49 @@ final class MemoryApp: NSObject, NSApplicationDelegate, NSWindowDelegate, @MainA
         }
         print("PASS process sampling resumes after simulated sleep/wake notifications")
         close()
+        guard await waitFor({ panel?.isVisible == false }) else {
+            fputs("FAIL panel did not close before the quit test\n", stderr)
+            exit(1)
+        }
+
+        // Closing the application in front from the panel leaves the panel open.
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.addsToRecentItems = false
+        guard let path = CommandLine.arguments.dropFirst().first,
+              let app = try? await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: config) else {
+            fputs("FAIL quit fixture did not launch\n", stderr)
+            exit(1)
+        }
+        func fail(_ message: String) -> Never {
+            if !app.isTerminated { app.forceTerminate() }
+            fputs("FAIL \(message)\n", stderr)
+            exit(1)
+        }
+        _ = await waitFor({ app.isActive })
+        print("QUIT_FIXTURE active=\(app.isActive)")
+        show()
+        func fixture() -> TargetInfo? {
+            guard let data = monitor.panel.data,
+                  let group = data.groups.first(where: { $0.allProcesses.contains { $0.id.pid == app.processIdentifier } })
+            else { return nil }
+            return data.info(for: group)
+        }
+        guard await waitFor({ fixture()?.quit != nil }), let info = fixture() else { fail("quit fixture is not listed") }
+        monitor.panel.requestQuit(info)
+        for _ in 0..<3 where monitor.panel.pending != nil { await monitor.panel.confirm() }
+        guard monitor.isQuitting || app.isTerminated else { fail("quit fixture was not asked to close") }
+        // What the system does to the menu bar session when the focus moves.
+        if let statusItem { statusItemDidEndExpandedInterfaceSession(statusItem, animated: true) }
+        guard await waitFor({ app.isTerminated && !monitor.isQuitting }) else { fail("quit fixture kept running") }
+        try? await Task.sleep(for: .seconds(3))
+        guard isOpen, panel?.isVisible == true, panel?.alphaValue == 1 else {
+            fail("panel closed together with the application it closed")
+        }
+        print("PASS panel stays open after closing an application from it (key=\(panel?.isKeyWindow == true))")
+        close()
+        guard await waitFor({ panel?.isVisible == false }) else { fail("panel no longer closes after a quit") }
+        print("PASS the panel still closes on request after a quit")
         exit(0)
     }
     #endif

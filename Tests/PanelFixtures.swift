@@ -125,15 +125,45 @@ enum PanelFixtures {
 
     static let secretTitle = "Bellek paneli entegrasyonu"
 
+    /// The scene with what sessions left behind: 850 (over 851), 853 and 854 from ones that are gone, 852
+    /// from 201, and 702 inside Safari. The engine calls 850 safe and 852 worth a look.
+    static func leftovers() -> Scene {
+        var scene = scene()
+        let node = "/opt/homebrew/bin/node"
+        let rows = [
+            row(record(850, 1, node, 320), quits: true),
+            row(record(851, 850, "/opt/homebrew/bin/esbuild", 45), quits: true, parent: "node"),
+            row(record(852, 1, node, 480), quits: true),
+            row(record(853, 1, "/usr/local/bin/codex", 150), reason: "Aktif Codex geliştirme zinciri korunuyor."),
+            row(record(854, 1, "/Users/demo/.local/bin/claude", 90), reason: DesktopSessionGuard.reason)]
+        let inSafari = row(record(702, 1, "/Applications/Safari.app/Contents/XPCServices/Helper", 70), quits: true)
+        let apps = scene.sample.rows.map { row in
+            row.app.name == "Safari" ? app(row.app.name, row.app.bundleID, row.app.bundlePath,
+                                           rows: row.tree + [inSafari]) : row
+        }
+        let own = Set(scene.sessions.sessions.flatMap(\.members).map(\.record.identity))
+        scene.sample = sample(apps, background: scene.sample.background + rows,
+                              extra: scene.sample.allProcesses.filter { own.contains($0.id) })
+        scene.sessions = SessionSnapshot(sessions: scene.sessions.sessions, shared: [],
+                                         detached: (rows + [inSafari]).map { row in
+            SessionMember(record: row.record, depth: row.id.pid == 851 ? 1 : 0, family: .node, link: .remembered,
+                          parentName: row.parentName, session: row.id.pid == 852 ? identity(201) : nil)
+        })
+        scene.ranked += [ranked(rows[0], .safe, "Arka planda ve sakin.", members: [rows[1]]),
+                         ranked(rows[2], .review, "Bir süredir iş yapmıyor görünüyor.")]
+        return scene
+    }
+
     struct Scene {
         var sample: ApplicationSample
         var sessions: SessionSnapshot
         var ranked: [(target: ScoringTarget, assessment: Assessment)]
         var infos: [pid_t: ProcessIdentityInfo]
 
-        func input(names: [NameKey: String] = [:]) -> PanelInput {
+        func input(names: [NameKey: String] = [:],
+                   activity: @escaping (ProcessIdentity) -> ProcessActivity? = { _ in nil }) -> PanelInput {
             PanelInput(sample: sample, sessions: sessions, ranked: ranked,
-                       info: { [infos] in infos[$0.pid] }, activity: { _ in nil }, name: { names[$0] },
+                       info: { [infos] in infos[$0.pid] }, activity: activity, name: { names[$0] },
                        commandKey: { _ in nil })
         }
     }

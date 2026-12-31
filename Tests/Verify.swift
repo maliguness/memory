@@ -48,6 +48,7 @@ struct Verify {
             } else {
                 guard CommandLine.arguments.count == 2 else { throw VerificationFailure(description: "fixture URL required") }
                 try modelTests()
+                try menuStatusTests()
                 try cpuUnitTests()
                 try activityTests()
                 try subtreeTests()
@@ -86,6 +87,7 @@ struct Verify {
                 try preferenceDurabilityTests()
                 try nameKeyTests()
                 try preferenceScoringTests()
+                try growthTrendTests()
                 try panelMappingTests()
                 try panelFoldTests()
                 try panelHistoryTests()
@@ -93,6 +95,10 @@ struct Verify {
                 try await panelRecheckTests()
                 try panelWatchTests()
                 try panelSessionFigureTests()
+                try panelSummaryTests()
+                try panelGrowthTests()
+                try await panelLeftoverTests()
+                try panelVersionTests()
                 try watchLogTests()
                 try watchGapTests()
                 try await applicationTests(URL(fileURLWithPath: CommandLine.arguments[1]))
@@ -297,6 +303,44 @@ struct Verify {
                   "compressor, swap and kernel pressure are readable without administrator access")
         print("METRICS total=\(metrics.total) used=\(metrics.used!) compressed=\(metrics.compressed!) swap=\(metrics.swap!) pressure=\(metrics.pressure!.rawValue)")
         try compareNativeTools()
+    }
+
+    static func menuStatusTests() throws {
+        func memory(_ used: UInt64?, _ pressure: Pressure?) -> SystemMemory {
+            SystemMemory(total: 100, used: used, compressed: nil, swap: nil, pressure: pressure)
+        }
+        let cases: [(pressure: Pressure?, symbol: String, toolTip: String, label: String)] = [
+            (.normal, "memorychip", "Memory · Bellek baskısı: Normal · Bellek kullanımı 62%",
+             "Memory, bellek baskısı normal, bellek kullanımı 62%"),
+            (.warning, "exclamationmark.triangle", "Memory · Bellek baskısı: Yüksek · Bellek kullanımı 62%",
+             "Memory, bellek baskısı yüksek, bellek kullanımı 62%"),
+            (.critical, "exclamationmark.triangle.fill", "Memory · Bellek baskısı: Kritik · Bellek kullanımı 62%",
+             "Memory, bellek baskısı kritik, bellek kullanımı 62%"),
+            (nil, "memorychip", "Memory · Bellek kullanımı 62%", "Memory, bellek kullanımı 62%")
+        ]
+        for item in cases {
+            let status = MenuStatus(memory(62, item.pressure))
+            try check(status.symbol == item.symbol && status.toolTip == item.toolTip
+                        && status.accessibilityLabel == item.label && status.accessibilityLabel.hasSuffix("%"),
+                      "menu bar: symbol and texts for pressure \(item.pressure?.title ?? "unread")")
+        }
+        try check(MenuStatus(nil).label == "—" && MenuStatus(memory(nil, .warning)).label == "—"
+                    && MenuStatus(memory(nil, .warning)).toolTip == "Memory · Bellek baskısı: Yüksek · Bellek kullanımı —",
+                  "menu bar: an unread percentage is a dash")
+        try check(MenuStatus(memory(62, .normal)) != MenuStatus(memory(62, .warning))
+                    && MenuStatus(memory(62, .warning)) == MenuStatus(memory(62, .warning)),
+                  "menu bar: two readings differ when only the pressure does")
+
+        var menu = MenuStatusChange()
+        let first = menu.take(memory(62, .normal))
+        try check(first == MenuStatus(memory(62, .normal)) && menu.last == first, "menu bar: the first status is drawn")
+        let raised = menu.take(memory(62, .warning))
+        try check(raised == MenuStatus(memory(62, .warning)) && menu.last == raised,
+                  "menu bar: pressure alone, at the same percentage, draws the item again")
+        try check(menu.take(memory(62, .warning)) == nil && menu.last == raised,
+                  "menu bar: the same status is not drawn twice")
+        let moved = menu.take(memory(63, .warning))
+        try check(moved?.percent == 63 && menu.last == moved, "menu bar: a new percentage draws the item again")
     }
 
     /// Checks the CPU unit against `getrusage`, which the kernel reports in seconds and
@@ -853,6 +897,16 @@ struct Verify {
         let MiB = 1_048_576.0
         try check(usedDelta < 128 * MiB && compressedDelta < 64 * MiB && swapDelta < 32 * MiB,
                   "native RAM, compressor and swap agree with bracketed samples and sampling tolerances")
+
+        try check(ChipTemperature.hottest([-10, 0, 58.5, 101.7, 900, .nan]) == 101.7 && ChipTemperature.hottest([0]) == nil,
+                  "the hottest plausible core is shown, and no number when none answers")
+        try check(["Tp1K", "Te06", "Tg0j"].allSatisfy { ChipTemperature.isCore(ChipTemperature.code($0)) }
+                      && !["Tf04", "TB0T", "TPD0", "PSTR"].contains { ChipTemperature.isCore(ChipTemperature.code($0)) },
+                  "battery and power-management sensors are not taken for cores")
+        // A virtual machine has no such sensor.
+        if let chip = ChipTemperature.shared.read() {
+            try check(chip > 10 && chip < 130, "the live core temperature is plausible")
+        }
     }
 
     private static func readCommand(_ path: String, _ arguments: [String]) throws -> String {

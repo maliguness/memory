@@ -338,6 +338,174 @@ extension Verify {
                   "a protected app's leftover process is protected in scoring")
     }
 
+    static func growthTrendTests() throws {
+        let start = SuspendingClock.now
+        let wall = ContinuousClock.now
+        func at(_ minute: Int) -> SuspendingClock.Instant { start + .seconds(minute * 60) }
+        func bytes(_ megabytes: Double) -> UInt64 { UInt64(megabytes * 1_048_576) }
+        /// nil: its counters could not be read.
+        func record(_ pid: pid_t, _ megabytes: Double?, started: UInt64 = 1_000) -> ProcessRecord {
+            var record = ProcessRecord(
+                identity: ProcessIdentity(pid: pid, uid: getuid(), startSeconds: started, startMicros: 0),
+                parent: 1, flags: 0, path: "/usr/local/bin/python3", name: "python3",
+                counters: megabytes.map { ProcessCounters(footprint: bytes($0), cpu: 0, diskRead: 0, diskWrite: 0) })
+            record.terminal = .detached
+            return record
+        }
+        func observe(_ ledger: ActivityLedger, _ records: [ProcessRecord], _ minute: Int, slept: Int = 0) {
+            ledger.observe(records, at: at(minute), wall: wall + .seconds(minute * 60 + slept), present: true)
+        }
+        /// Megabytes along straight lines between the corners, level before the first and after the last.
+        func path(_ corners: (minute: Int, level: Double)...) -> (Int) -> Double? {
+            { minute in
+                guard let next = corners.firstIndex(where: { $0.minute >= minute }) else { return corners.last?.level }
+                guard next > 0 else { return corners[0].level }
+                let a = corners[next - 1], b = corners[next]
+                return a.level + (b.level - a.level) * Double(minute - a.minute) / Double(b.minute - a.minute)
+            }
+        }
+        typealias Reading = (growth: (rise: UInt64, seconds: Double)?, trend: FootprintTrend)
+        /// One process through a ledger, judged at every reading. It is first seen at minute -10, so
+        /// that minute 0 is the first point kept.
+        func follow(to last: Int, every step: Int = 1, _ level: (Int) -> Double?) -> [Int: Reading] {
+            let ledger = ActivityLedger(hasExited: { _ in false })
+            var readings: [Int: Reading] = [:]
+            for minute in stride(from: -10, through: last, by: step) {
+                let record = record(10, level(minute))
+                observe(ledger, [record], minute)
+                let trend = ledger.activity(for: record.identity)!.trend
+                readings[minute] = (trend.growth(current: record.counters?.footprint, at: at(minute)), trend)
+            }
+            return readings
+        }
+        func marked(_ readings: [Int: Reading]) -> [Int] { readings.filter { $0.value.growth != nil }.keys.sorted() }
+
+        let steady = follow(to: 60, path((0, 500), (60, 980)))
+        try check(steady[25]?.growth == nil && steady[35]?.growth?.rise == bytes(280)
+                    && steady[60]?.growth?.rise == bytes(480) && steady[60]?.growth?.seconds == 3_600
+                    && marked(steady) == Array(32...60),
+                  "growth: a steady rise is marked after half an hour, measured from the oldest point")
+        try check(steady[35]?.trend.growth(current: bytes(850), at: at(45)) != nil
+                    && steady[35]?.trend.growth(current: bytes(850), at: at(46)) == nil,
+                  "growth: a series without a point for over 10 minutes is not judged")
+        try check(marked(follow(to: 120, path((-10, 0), (-1, 2_048)))).isEmpty,
+                  "growth: what a process takes in its first 10 minutes does not count")
+        let small = follow(to: 120, path((-10, 30), (120, 60)))
+        try check(marked(small).isEmpty && small.values.allSatisfy { $0.trend.points.isEmpty },
+                  "growth: a small process is not tracked at all")
+        try check(marked(follow(to: 120, path((21, 500), (22, 1_524)))).isEmpty, "growth: one jump is not growth")
+        try check(marked(follow(to: 120, path((0, 500), (39, 578), (40, 1_604), (120, 1_764)))).isEmpty,
+                  "growth: nor is one jump on top of a slow rise")
+        try check(marked(follow(to: 60, path((9, 500), (10, 650), (29, 650), (30, 800), (49, 800), (50, 950)))).isEmpty,
+                  "growth: a few steps with level stretches between them are not a steady rise")
+        try check(marked(follow(to: 60, path((0, 20_480), (60, 20_960)))).isEmpty,
+                  "growth: a steady rise that is small for the process is not marked")
+        try check(marked(follow(to: 120, path((0, 500), (40, 820)))) == Array(32...49),
+                  "growth: a rise that has stopped is no longer marked")
+
+        let dropped = follow(to: 71, path((0, 500), (30, 800), (31, 700), (71, 2_300)))
+        try check(dropped[31]?.trend.points.count == 1 && dropped[31]?.trend.points.first?.at == at(31)
+                    && dropped[31]?.trend.points.first?.bytes == bytes(700) && dropped[31]?.trend.ceiling == bytes(800)
+                    && marked(dropped) == [30] + Array(61...71),
+                  "growth: letting memory go starts the series over from that reading")
+        let dipped = follow(to: 31, path((0, 500), (30, 800), (31, 740)))
+        try check(dipped[31]?.trend.points.count == 7 && dipped[31]?.trend.ceiling == nil,
+                  "growth: a dip within the margin does not")
+        try check(marked(follow(to: 240, path((30, 2_048), (31, 1_433.6), (76, 2_099.2)))).isEmpty,
+                  "growth: filling up again to the old level is not growth")
+        let passed = follow(to: 91, path((30, 2_048), (31, 1_433.6), (76, 2_048), (91, 2_457.6)))
+        try check(marked(passed) == Array(84...91)
+                    && passed[91]?.growth?.rise == bytes(2_457.6) - bytes(1_433.6),
+                  "growth: past the old level and its margin it is, measured from the bottom")
+        let long = follow(to: 151, path((30, 3_072), (31, 1_024), (151, 1_744)))
+        try check(long[95]?.trend.ceiling == bytes(3_072) && long[96]?.trend.ceiling == nil
+                    && marked(long) == Array(96...151),
+                  "growth: the old level is forgotten once the series no longer reaches back to the release")
+        let twice = follow(to: 60, path((30, 3_072), (31, 2_048), (50, 2_048), (51, 1_024)))
+        try check(twice[60]?.trend.ceiling == bytes(3_072) && twice[60]?.trend.points.first?.at == at(51),
+                  "growth: after two releases the higher level stays")
+
+        let released = path((10, 2_048), (11, 1_024))
+        let gap = follow(to: 42) { 32...41 ~= $0 ? nil : released($0) }
+        let bridged = follow(to: 41) { 32...40 ~= $0 ? nil : released($0) }
+        try check(gap[41]?.trend.ceiling != nil && gap[42]?.trend.points.count == 1 && gap[42]?.trend.ceiling == nil,
+                  "growth: more than 10 minutes without a point start the series over")
+        try check(bridged[41]?.trend.points.count == 6 && bridged[41]?.trend.ceiling != nil,
+                  "growth: 10 minutes without one do not")
+        let unread = follow(to: 60) { $0 == 35 ? nil : 500 + 8 * Double($0) }
+        try check(unread[35]?.trend.points.count == 7 && unread[36]?.trend.points.count == 8
+                    && marked(unread) == Array(32...34) + Array(36...60),
+                  "growth: an unread counter adds no point and does not break the series")
+        let hours = follow(to: 170, path((-10, 500), (170, 5_000)))
+        let sparse = follow(to: 170, every: 8, path((-10, 500), (170, 5_000)))
+        try check(hours.values.map(\.trend.points.count).max() == 13 && sparse.allSatisfy { minute, reading in
+            reading.trend.points.allSatisfy { $0.at.duration(to: at(minute)) <= .seconds(3_900) }
+        }, "growth: at most 13 points are kept, none older than 65 minutes")
+
+        let sleeper = ActivityLedger(hasExited: { _ in false })
+        for minute in -10...20 { observe(sleeper, [10, 11].map { record($0, released(minute)) }, minute) }
+        func trend(_ pid: pid_t) -> FootprintTrend? { sleeper.activity(for: record(pid, nil).identity)?.trend }
+        observe(sleeper, [record(10, 1_024)], 21, slept: 59)
+        try check(trend(10)?.points.count == 3 && trend(11)?.points.count == 2 && trend(11)?.ceiling != nil,
+                  "growth: less than a minute asleep keeps the series")
+        observe(sleeper, [record(10, 1_024)], 22, slept: 59 + 7_200)
+        try check(trend(10)?.points.count == 1 && trend(10)?.points.first?.at == at(22) && trend(10)?.ceiling == nil
+                    && trend(11)?.points.isEmpty == true && trend(11)?.ceiling == nil,
+                  "growth: after a sleep every series starts over")
+
+        var exited: Set<ProcessIdentity> = []
+        let reused = ActivityLedger(hasExited: { exited.contains($0) })
+        for minute in -10...40 { observe(reused, [record(10, 500 + 8 * Double(minute))], minute) }
+        let old = record(10, nil).identity, successor = record(10, 900, started: 2_000)
+        let tracked = reused.activity(for: old)?.trend.points.count
+        exited = [old]
+        observe(reused, [successor], 41)
+        try check(tracked == 9 && reused.activity(for: old) == nil && reused.count == 1
+                    && reused.activity(for: successor.identity)?.trend.points.isEmpty == true,
+                  "growth: a reused PID inherits no points and the exited process is let go")
+
+        let full = ActivityLedger(hasExited: { exited.contains($0) })
+        let crowd = (0..<FootprintTrend.limit).map { record(1_000 + pid_t($0), 100) }
+        func isTracked(_ record: ProcessRecord) -> Bool {
+            full.activity(for: record.identity)?.trend.points.isEmpty == false
+        }
+        let late = record(9_000, 100)
+        observe(full, crowd + [record(9_000, 30)], -10)
+        observe(full, crowd + [record(9_000, 30)], 0)
+        observe(full, crowd + [late], 1)
+        try check(crowd.allSatisfy(isTracked) && !isTracked(late), "growth: a full ledger starts no further series")
+        exited = [crowd[0].identity]
+        observe(full, crowd.dropFirst() + [late], 2)
+        observe(full, crowd.dropFirst() + [late], 3)
+        try check(isTracked(late) && crowd.dropFirst().allSatisfy(isTracked),
+                  "growth: an exit makes room for another series")
+
+        // Two processes alike in all but their growth are judged alike.
+        let ledger = ActivityLedger(hasExited: { _ in false })
+        var pair: [ProcessRecord] = []
+        for minute in -10...60 {
+            pair = [record(920_011, 500 + 8 * Double(minute)), record(920_012, 500)]
+            observe(ledger, pair, minute)
+        }
+        let growths = pair.map {
+            ledger.activity(for: $0.identity)?.trend.growth(current: $0.counters?.footprint, at: at(60))?.rise
+        }
+        var sources = TaskDetectors.Environment()
+        sources.info = { _ in ProcessIdentityInfo(family: .python, kind: .script, taskName: Claim("x", .likely)) }
+        sources.activity = { ledger.activity(for: $0) }
+        sources.signals = { _ in
+            ProcessSignals(measuredAt: at(60), assertions: [], descriptors: nil, listening: [], terminal: nil)
+        }
+        sources.date = { Date(timeIntervalSince1970: 10_000) }
+        let targets = Scoring.targets(records: Dictionary(uniqueKeysWithValues: pair.map { ($0.identity.pid, $0) }),
+                                      apps: [], frontmost: nil, held: nil, history: nil, userProtected: [],
+                                      ledger: ProtectionLedger(responsible: { _ in nil }), sources: sources, at: at(60))
+        let judged = Scoring.ranked(targets, reports: [], at: at(60)).map(\.assessment)
+        try check(growths == [bytes(480), nil] && judged.count == 2 && judged.allSatisfy { $0.tier == .review }
+                    && judged[0].reason == judged[1].reason && judged[0].safety == judged[1].safety,
+                  "growth: tier, reason and safety do not depend on it")
+    }
+
     /// The name a bundle declares for itself, when it is safe to show.
     static func declaredAppName(_ bundle: String, _ paths: PathGuard) -> String? {
         paths.resolve(bundle + "/Contents/Info.plist").flatMap { NSDictionary(contentsOfFile: $0) }

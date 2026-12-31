@@ -454,6 +454,7 @@ struct MemoryPanel: View {
         let count = backgroundEntries.count
         let cards = state.data?.sortedCards ?? []
         let largest = max(1, cards.map(\.held.measured).max() ?? 1)
+        if let summary = state.suggestionSummary { suggestionLink(summary) }
         Button { state.showsBackground = true } label: {
             HStack(spacing: 8) {
                 Image(systemName: "gearshape.2").foregroundStyle(.secondary).frame(width: 20)
@@ -490,6 +491,29 @@ struct MemoryPanel: View {
                     .padding(.bottom, isLast ? gap : 0)
             }
         }
+    }
+
+    /// Only opens the other tab.
+    private func suggestionLink(_ summary: String) -> some View {
+        Button { state.tab = .suggestions } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "lightbulb").foregroundStyle(.secondary).frame(width: 20)
+                Text("Öneriler").fontWeight(.medium)
+                Text(summary).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .hybridSurface()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.hover(radius: 10))
+        .accessibilityLabel("Öneriler: " + summary.replacingOccurrences(of: " · ", with: ", "))
+        .accessibilityHint("Öneriler sekmesini açar")
+        .padding(.bottom, 5)
     }
 
     private func projects(of group: PanelGroup) -> [String] {
@@ -533,6 +557,7 @@ struct MemoryPanel: View {
                                 if let note {
                                     Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                 }
+                                if let growth = info.growthNote { growthLine(growth) }
                             }
                             Spacer(minLength: 4)
                             VStack(alignment: .trailing, spacing: 3) {
@@ -546,7 +571,8 @@ struct MemoryPanel: View {
                     }
                     .buttonStyle(.hover(x: 4, y: 2))
                     .accessibilityLabel([group.name, "\(PanelFormat.memory(group.held)) kullanıyor", activity?.title,
-                                         names.isEmpty ? nil : "proje " + names.joined(separator: ", "), note]
+                                         names.isEmpty ? nil : "proje " + names.joined(separator: ", "), note,
+                                         info.growthNote]
                         .compactMap { $0 }.joined(separator: ", "))
                     .accessibilityHint("Ayrıntıları açar")
                     if group.protectionNote != nil {
@@ -571,7 +597,9 @@ struct MemoryPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.bottom, 3)
                     } else if group.protectionNote == nil, !group.quitsAsApp {
-                        Text(group.processes.allSatisfy { $0.quit == nil }
+                        Text(group.id == PanelBuilder.leftoverGroupID
+                             ? PanelLeftover.note(isLocked: group.suitability == .protected)
+                             : group.processes.allSatisfy { $0.quit == nil }
                              ? "Oturumlar Memory’den kapatılamaz; Claude’da arşivleyebilirsiniz."
                              : "Parçaları tek tek kapatabilirsiniz.")
                             .font(.caption)
@@ -584,17 +612,27 @@ struct MemoryPanel: View {
         }
     }
 
+    /// In the colour of the other small lines: it is no warning.
+    private func growthLine(_ text: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: "chart.line.uptrend.xyaxis")
+            Text(text).lineLimit(1)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
     private func processRow(_ process: PanelProcess, in group: PanelGroup, depth: Int, indented: Bool,
                             showsOwner: Bool) -> some View {
         let hasChildren = indented && !process.children.isEmpty
-        // The project has its own tag, so the text carries only the port or what started it.
+        // The project has its own tag, so the text carries only the port and what started it.
         var identity = process.identity
         identity.project = nil
         // A session with processes of its own states one figure: theirs and its own together.
         let total = process.session.flatMap { $0.total.count > 1 ? $0.total : nil }
         let memory = PanelFormat.memory(total ?? process.held)
         let extra = [showsOwner && group.showsCard && group.name != process.name ? group.name : nil,
-                     process.isUserNamed ? userNameMarker : identity.context,
+                     identity.line(isUserNamed: process.isUserNamed),
                      state.isSearchingByPID ? "PID \(process.pid)" : nil]
             .compactMap { $0 }.joined(separator: " · ")
         return HStack(spacing: 6) {
@@ -611,6 +649,7 @@ struct MemoryPanel: View {
                         if !extra.isEmpty {
                             Text(extra).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
+                        if let growth = process.growth { growthLine(growth.text) }
                         if process.causesProtection {
                             Label("Kapatmayı engelleyen iş", systemImage: "lock.fill")
                                 .font(.caption.weight(.semibold))
@@ -628,7 +667,7 @@ struct MemoryPanel: View {
             .buttonStyle(.hover(x: 4, y: 2))
             .accessibilityLabel([process.name, "\(total == nil ? "" : "oturum toplamı ")\(memory) kullanıyor",
                                  process.activity?.title, process.identity.project.map { "proje \($0)" },
-                                 extra.isEmpty ? nil : extra,
+                                 extra.isEmpty ? nil : extra, process.growth?.text,
                                  process.causesProtection ? "kapatmayı engelleyen iş" : nil]
                 .compactMap { $0 }.joined(separator: ", "))
             .accessibilityHint("Ayrıntıları açar")
