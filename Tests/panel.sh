@@ -11,4 +11,21 @@ sed -e 's/$(EXECUTABLE_NAME)/MemoryPanelTest/' -e 's/$(PRODUCT_NAME)/MemoryPanel
 xcrun swiftc -parse-as-library -module-cache-path "$scratch/cache" -O -D MEMORY_UI_TEST \
     "$project"/Sources/*.swift -o "$app/Contents/MacOS/MemoryPanelTest"
 /usr/bin/codesign --force --sign - "$app"
-"$app/Contents/MacOS/MemoryPanelTest"
+fixture="$scratch/MemoryQuitFixture.app"
+mkdir -p "$fixture/Contents/MacOS"
+cat > "$fixture/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.maligunes.Memory.QuitFixture</string>
+<key>CFBundleExecutable</key><string>MemoryQuitFixture</string>
+<key>CFBundleName</key><string>MemoryQuitFixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+xcrun swiftc -parse-as-library -module-cache-path "$scratch/cache" -O "$project/Tests/Fixture.swift" \
+    -o "$fixture/Contents/MacOS/MemoryQuitFixture"
+/usr/bin/codesign --force --sign - "$fixture"
+"$app/Contents/MacOS/MemoryPanelTest" "$fixture"

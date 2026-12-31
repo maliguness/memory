@@ -2,8 +2,9 @@ import Darwin
 import Foundation
 
 // Maps one sample and the engines' answers onto the panel's values. Every process is in exactly one
-// group: a Claude session's in "Claude Code", an app's in its app, the rest in a task card or in the
-// background list. A quit target is only ever the one the sample already made.
+// group: a Claude session's in "Claude Code", an app's in its app, what a session left behind in a card
+// of its own, the rest in a task card or in the background list. A quit target is only ever the one the
+// sample already made.
 
 struct PanelInput {
     let sample: ApplicationSample
@@ -42,6 +43,7 @@ enum PanelBuilder {
     static let reviewLimit = 5
 
     static let claudeGroupID = "claude-code"
+    static let leftoverGroupID = "claude-leftover"
     static let backgroundGroupID = "background"
 
     private static let taskFamilies: Set<ProcessFamily> =
@@ -54,6 +56,10 @@ enum PanelBuilder {
         if let claude = context.claudeGroup() {
             members = Set(claude.allProcesses.map(\.id))
             groups.append(claude)
+        }
+        if let leftover = context.leftoverGroup(taken: members, sessions: groups.flatMap(\.allProcesses)) {
+            members.formUnion(leftover.allProcesses.map(\.id))
+            groups.append(leftover)
         }
         groups += input.sample.rows.compactMap { context.appGroup($0, without: members) }
         groups += context.taskGroups(input.sample.background.filter { !members.contains($0.id) })
@@ -91,9 +97,12 @@ enum PanelBuilder {
             else { continue }
             let asApp = target.app != nil && group.quit?.identity == root
             guard asApp || target.app == nil && process.quit != nil else { continue }
+            // What a session left behind is never a safe candidate, and none at all while it is still open.
+            if case .detached? = process.identity.leftover { continue }
             let held = asApp ? group.held : process.held
             let isSmall = held.unmeasured == 0 && held.measured < smallBytes
-            let suitability: Suitability = assessment.tier == .safe ? .safe : .review
+            let suitability: Suitability = assessment.tier == .safe && process.identity.leftover == nil
+                ? .safe : .review
             covered.formUnion(target.members.map(\.identity))
             result.append(PanelSuggestion(target: asApp && group.single == nil ? .group(group.id) : .process(root),
                                           suitability: suitability, reason: assessment.reason, held: held,
@@ -127,13 +136,13 @@ enum PanelBuilder {
                 ?? (record.executableName == "claude" ? .claudeCode : Policy.isCodex(record) ? .codex : nil)
         }
 
-        func activity(_ record: ProcessRecord) -> PanelActivity? {
+        func activity(_ record: ProcessRecord, _ observed: ProcessActivity?) -> PanelActivity? {
             let report = input.reports.first { $0.subject == record.identity }
             let state: PanelActivity? = switch report?.verdict.state {
             case .working: .running
             case .waiting: .waiting
             case .unknown: .unclear
-            case nil: switch TaskDetectors.load(input.activity(record.identity), at: input.now) {
+            case nil: switch TaskDetectors.load(observed, at: input.now) {
                 case .busy: .running
                 case .quiet: .waiting
                 case .unobserved: nil
@@ -218,7 +227,8 @@ enum PanelBuilder {
                 effect: unknown ? "Ne olacağı bilinmiyor. Emin değilseniz açık bırakın." : info?.kind.impact ?? "",
                 confidence: unknown ? .unknown : info?.taskName.confidence ?? .unknown)
             let assessment = isRoot ? appAssessments[id] : processAssessments[id]
-            let activity = activity(record)
+            let observed = input.activity(id)
+            let activity = activity(record, observed)
             let suitability = suitability(row.target, assessment, running: activity == .running)
             var result = PanelProcess(
                 id: id, name: name, executable: record.executableName, path: record.path ?? "Okunamadı",
@@ -238,6 +248,8 @@ enum PanelBuilder {
             result.dependency = row.dependency
             result.activeReason = row.recommendation.active ? row.recommendation.reason : nil
             result.activity = activity
+            result.growth = observed?.trend.growth(current: record.counters?.footprint, at: input.now)
+                .map { PanelGrowth(rise: $0.rise, seconds: $0.seconds) }
             result.isBackground = !isRoot
             result.subject = subject(record, host: host)
             result.nameKey = input.commandKey(record)
@@ -349,6 +361,39 @@ enum PanelBuilder {
             result.nameKey = NameKey.session(entry)
             apply(&result)
             return result
+        }
+
+        /// What a session started and is no longer under one. What an open app holds stays on its card.
+        func leftoverGroup(taken: Set<ProcessIdentity>, sessions: [PanelProcess]) -> PanelGroup? {
+            let held = taken.union(input.sample.rows.flatMap(\.tree).map(\.id))
+            let members = input.sessions.detached.filter { !held.contains($0.record.identity) }
+            let origins = Dictionary(members.compactMap { member in member.session.map { (member.record.identity, $0) } },
+                                     uniquingKeysWith: { first, _ in first })
+            // Those whose starter is gone come first; the largest first among each.
+            let listed = [true, false].flatMap { isOrphaned in
+                members.filter { ($0.session == nil) == isOrphaned }.compactMap { rows[$0.record.identity] }
+                    .sorted { $0.record.counters?.footprint ?? 0 > $1.record.counters?.footprint ?? 0 }
+            }
+            let processes = forest(listed, under: nil) { row in
+                var result = process(row)
+                let leftover: PanelLeftover = origins[row.id].map { origin in
+                    .detached(session: sessions.first { $0.id == origin }?.name)
+                } ?? .orphaned
+                result.identity.leftover = leftover
+                result.identity.startedBy = result.identity.startedBy ?? "Claude Code"
+                result.dependency = leftover.dependency
+                if result.suitability == .safe { result.suitability = .review }
+                return result
+            }
+            guard !processes.isEmpty else { return nil }
+            return PanelGroup(
+                id: PanelBuilder.leftoverGroupID, name: PanelLeftover.groupName,
+                icon: .symbol("arrow.triangle.branch", .orange),
+                identity: PanelIdentity(owner: "Claude Code", purpose: PanelLeftover.purpose,
+                                        effect: PanelLeftover.effect, confidence: .likely),
+                quitsAsApp: false,
+                suitability: processes.flatMap(\.subtree).allSatisfy { $0.quit == nil } ? .protected : .review,
+                reason: PanelLeftover.reason, keepsRows: true, processes: processes)
         }
 
         // MARK: Apps

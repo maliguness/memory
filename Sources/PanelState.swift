@@ -80,7 +80,7 @@ final class PanelState {
     var loginError: String?
     var fullDiskGranted = false
 
-    var tab = Tab.suggestions
+    var tab = Tab.applications
     var detail: PanelTarget?
     var showsSettings = false
     /// Counts closes of the panel, which lets go of the pointer highlight.
@@ -115,6 +115,17 @@ final class PanelState {
     var hasSuggestions: Bool {
         guard let pressure = memory?.pressure, pressure != .normal else { return false }
         return data?.suggestions.isEmpty == false
+    }
+
+    /// What the Öneriler tab holds, for the line that leads there; folded candidates count too.
+    /// nil when there is nothing to see.
+    var suggestionSummary: String? {
+        let candidates = hasSuggestions ? data?.suggestions ?? [] : []
+        let idle = idleSessions.count
+        let parts = [candidates.isEmpty ? nil
+                        : "\(candidates.count) \(candidates.allSatisfy(\.isSmall) ? "küçük aday" : "aday")",
+                     idle == 0 ? nil : "\(idle) boşta Claude oturumu"].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var sections: SuggestionSections { SuggestionSections(data?.suggestions ?? []) }
@@ -173,6 +184,23 @@ final class PanelState {
             showsSettings = false
             showsBackground = false
         }
+    }
+
+    /// Every opening starts on the applications list, not where the panel was left. The notice stays:
+    /// it may report a close that finished while the panel was hidden.
+    func returnHome() {
+        tab = .applications
+        detail = nil
+        pending = nil
+        showsSettings = false
+        showsBackground = false
+        showsSearch = false
+        search = ""
+        showsSmallSafe = false
+        showsAllReview = false
+        expandedGroups = []
+        collapsed = []
+        scrollTarget = nil
     }
 
     /// Closes the topmost layer; false when the panel itself should close.

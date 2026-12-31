@@ -68,7 +68,7 @@ struct PanelDetail: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(info.title).font(.title3.weight(.semibold))
                                 .fixedSize(horizontal: false, vertical: true)
-                            if let line = info.isUserNamed ? userNameMarker : identity.context {
+                            if let line = identity.line(isUserNamed: info.isUserNamed) {
                                 Text(line).font(.caption).foregroundStyle(.secondary)
                             }
                             if let activity = info.activity { ActivityBadge(activity: activity) }
@@ -97,13 +97,19 @@ struct PanelDetail: View {
                         }
                     }
                     if let session { sessionCard(session) }
+                    if let leftover = identity.leftover {
+                        card {
+                            Text("Claude oturumu bağı").font(.caption).foregroundStyle(.secondary)
+                            Text(leftover.detail).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     card {
                         Text(info.quit == nil ? "Neden kapatılamıyor?" : "Kapatırsanız")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(identity.effect).fixedSize(horizontal: false, vertical: true)
-                        if info.quit != nil, let dependency = info.dependency {
-                            Text(dependency).font(.caption).foregroundStyle(.secondary)
+                        if let note = info.effectNote {
+                            Text(note).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -113,6 +119,16 @@ struct PanelDetail: View {
                         // A session states one figure, its total, in its own card above.
                         if let note = memoryNote {
                             Text(note)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if let growth = info.growthNote {
+                        card {
+                            Text("Bellek eğilimi").font(.caption).foregroundStyle(.secondary)
+                            Text(growth).fixedSize(horizontal: false, vertical: true)
+                            Text("Yalnızca bir gözlem: sorun olduğunu göstermez ve kapatma değerlendirmesini değiştirmez.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -509,7 +525,16 @@ struct PanelSettings: View {
                         if let error = state.loginError { Text(error).font(.caption).foregroundStyle(.red) }
                     }
 
-                    Button("Memory’den çık") { state.actions.quitMemory() }.hoverHighlight().padding(.top, 4)
+                    HStack {
+                        Button("Memory’den çık") { state.actions.quitMemory() }.hoverHighlight()
+                        Spacer()
+                        let bundle = Bundle.main.infoDictionary
+                        if let version = PanelFormat.version(bundle) {
+                            caption(version)
+                                .accessibilityLabel(PanelFormat.version(bundle, spoken: true) ?? version)
+                        }
+                    }
+                    .padding(.top, 4)
                 }
                 .padding(12)
             }

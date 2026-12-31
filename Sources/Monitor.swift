@@ -19,6 +19,12 @@ final class Monitor: ObservableObject {
     @Published private(set) var forceTarget: QuitTarget?
 
     var isQuitting: Bool { quitting != nil }
+    private var quitEnded: ContinuousClock.Instant?
+    /// A closing application hands its focus on, during the close or just after it. That is Memory's
+    /// own doing, not the user leaving the panel.
+    var holdsPanel: Bool {
+        isQuitting || quitEnded.map { ContinuousClock.now - $0 < .seconds(2) } == true
+    }
     /// What the panel reads; this object fills it and takes its requests.
     let panel = PanelState()
     /// The one store of the user's choices in this process.
@@ -26,7 +32,8 @@ final class Monitor: ObservableObject {
     private let sessions = SessionModel()
     private var history = MemoryHistory()
 
-    var statusChanged: (() -> Void)?
+    var statusChanged: ((MenuStatus) -> Void)?
+    var quitClosed: (() -> Void)?
     private let defaults = UserDefaults.standard
     private let workspace = NSWorkspace.shared
     private var visible = false
@@ -41,7 +48,7 @@ final class Monitor: ObservableObject {
     private var sampling = false
     private var needsRefresh = false
     private var revision = 0
-    private var lastMenuPercent: Int?
+    private var menu = MenuStatusChange()
     private var schedule = SamplingSchedule()
     private let forkWatcher = ForkWatcher()
 
@@ -210,6 +217,8 @@ final class Monitor: ObservableObject {
             applications = nil
             PanelIcons.clear()
             panel.hoverEpoch += 1
+            // Out of sight, so that the change of screen is never seen.
+            panel.returnHome()
         }
         resetTimer()
         refresh()
@@ -292,7 +301,9 @@ final class Monitor: ObservableObject {
                 if !force, !target.isClaudeApp { forceTarget = target }
             }
             quitting = nil
+            quitEnded = .now
             publishNotice(failed: result != .closed)
+            if result == .closed { quitClosed?() }
             refresh()
         }
     }
@@ -485,7 +496,7 @@ final class Monitor: ObservableObject {
             if token == revision, !sleeping {
                 // Keep the hidden panel's summary current without publishing every sample.
                 cachedSummary = summary
-                if detail || memory == nil || lastMenuPercent != summary.percent {
+                if detail || memory == nil || menu.last?.percent != summary.percent {
                     memory = summary
                 }
                 if detail {
@@ -496,10 +507,7 @@ final class Monitor: ObservableObject {
                     panel.openApps = Self.openApps(detailSample)
                     panel.fullDiskGranted = FullDiskProbe.shared.level() == .fullDisk
                 }
-                if lastMenuPercent != summary.percent {
-                    lastMenuPercent = summary.percent
-                    statusChanged?()
-                }
+                if let status = menu.take(summary) { statusChanged?(status) }
             }
             sampling = false
             if needsRefresh {
@@ -512,6 +520,8 @@ final class Monitor: ObservableObject {
     private var cachedSummary: SystemMemory?
 
     func preparePanel() {
+        // Reopened during the closing fade, the panel was never hidden.
+        panel.returnHome()
         if let cachedSummary { memory = cachedSummary }
         panel.history = history
     }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import IOKit
 
 enum Pressure: Int32 {
     case normal = 1, warning = 2, critical = 4
@@ -72,27 +73,85 @@ struct SystemMemory {
     }
 }
 
-/// The hottest sensor on the chip, in °C. macOS has no public call for this: the HID event functions used
-/// here are in IOKit but not in the SDK, so any one of them may be gone in a later release, and then there
-/// is simply no number. No root. The sensors are named by the hardware, not documented.
+/// What the menu bar item says, apart from how it is drawn.
+struct MenuStatus: Equatable {
+    let percent: Int?
+    let pressure: Pressure?
+
+    init(_ memory: SystemMemory?) {
+        percent = memory?.percent
+        pressure = memory?.pressure
+    }
+
+    var label: String { percent.map { "\($0)%" } ?? "—" }
+
+    var symbol: String {
+        switch pressure {
+        case .normal, nil: "memorychip"
+        case .warning: "exclamationmark.triangle"
+        case .critical: "exclamationmark.triangle.fill"
+        }
+    }
+
+    var toolTip: String {
+        "Memory · " + (pressure.map { "Bellek baskısı: \($0.title) · " } ?? "") + "Bellek kullanımı \(label)"
+    }
+
+    var accessibilityLabel: String {
+        let level = switch pressure {
+        case .normal: "bellek baskısı normal, "
+        case .warning: "bellek baskısı yüksek, "
+        case .critical: "bellek baskısı kritik, "
+        case nil: ""
+        }
+        return "Memory, \(level)bellek kullanımı \(label)"
+    }
+}
+
+/// Decides when the menu bar item is drawn again: when the percentage or the pressure changes.
+struct MenuStatusChange {
+    private(set) var last: MenuStatus?
+
+    /// The new status, or nil when nothing the item shows has changed.
+    mutating func take(_ memory: SystemMemory?) -> MenuStatus? {
+        let status = MenuStatus(memory)
+        guard status != last else { return nil }
+        last = status
+        return status
+    }
+}
+
+/// The hottest processor or graphics core, in °C, from the system management controller. No root. macOS has
+/// no public call for this and the sensors are not documented, so where none answers there is no number.
+/// The HID sensors named "PMU tdie" are not used: they stay near 60 °C while the cores pass 100 °C.
 final class ChipTemperature: @unchecked Sendable {
     static let shared = ChipTemperature()
 
-    private typealias Create = @convention(c) (CFAllocator?) -> Unmanaged<AnyObject>?
-    private typealias Match = @convention(c) (AnyObject, CFDictionary) -> Int32
-    private typealias Services = @convention(c) (AnyObject) -> Unmanaged<CFArray>?
-    private typealias Property = @convention(c) (AnyObject, CFString) -> Unmanaged<AnyObject>?
-    private typealias Event = @convention(c) (AnyObject, Int64, Int32, Int64) -> Unmanaged<AnyObject>?
-    private typealias Value = @convention(c) (AnyObject, Int32) -> Double
+    /// The controller's 80-byte request and answer, by the offsets of its fields.
+    private struct Message {
+        static let size = 80
+        var bytes = [UInt8](repeating: 0, count: size)
 
-    private static let temperatureEvent: Int64 = 15
+        subscript(offset: Int) -> UInt32 {
+            get { bytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
+            set { bytes.withUnsafeMutableBytes { $0.storeBytes(of: newValue, toByteOffset: offset, as: UInt32.self) } }
+        }
+        var key: UInt32 { get { self[0] } set { self[0] = newValue } }
+        var valueSize: UInt32 { get { self[28] } set { self[28] = newValue } }
+        var valueType: UInt32 { self[32] }
+        var result: UInt8 { bytes[40] }
+        var command: UInt8 { get { bytes[42] } set { bytes[42] = newValue } }
+        var index: UInt32 { get { self[44] } set { self[44] = newValue } }
+        /// Numbers of type "flt " are in the machine's byte order, the key count is big-endian.
+        var value: UInt32 { self[48] }
+    }
+
+    private static let readValue: UInt8 = 5, keyAtIndex: UInt8 = 8, readInfo: UInt8 = 9
 
     private let lock = NSLock()
     private var prepared = false
-    private var client: AnyObject?
-    private var sensors: [AnyObject] = []
-    private var copyEvent: Event?
-    private var floatValue: Value?
+    private var connection: io_connect_t = 0
+    private var sensors: [UInt32] = []
 
     func read() -> Double? {
         lock.lock()
@@ -101,38 +160,54 @@ final class ChipTemperature: @unchecked Sendable {
             prepared = true
             prepare()
         }
-        guard let copyEvent, let floatValue else { return nil }
-        return Self.hottest(sensors.compactMap { sensor in
-            guard let event = copyEvent(sensor, Self.temperatureEvent, 0, 0)?.takeRetainedValue() else { return nil }
-            return floatValue(event, Int32(Self.temperatureEvent << 16))
-        })
+        return Self.hottest(sensors.compactMap { value(of: $0, size: 4) }.map { Double(Float(bitPattern: $0)) })
     }
 
-    /// An absent sensor answers with a large negative number.
+    /// A performance core that is switched off answers with a few degrees; the maximum passes over it.
     static func hottest(_ values: [Double]) -> Double? {
         values.filter { $0 > 0 && $0 < 150 }.max()
     }
 
+    /// Performance cores (Tp), efficiency cores (Te) and graphics (Tg). Not Tf: on an M2 Pro one of those
+    /// always answers 109.
+    static func isCore(_ key: UInt32) -> Bool {
+        ["Tp", "Te", "Tg"].contains { code($0 + "\0\0") >> 16 == key >> 16 }
+    }
+
+    static func code(_ name: String) -> UInt32 { name.utf8.reduce(0) { $0 << 8 | UInt32($1) } }
+
+    private func send(_ request: Message) -> Message? {
+        var answer = Message()
+        var size = Message.size
+        let status = IOConnectCallStructMethod(connection, 2, request.bytes, Message.size, &answer.bytes, &size)
+        return status == kIOReturnSuccess && answer.result == 0 ? answer : nil
+    }
+
+    private func value(of key: UInt32, size: UInt32) -> UInt32? {
+        var request = Message()
+        request.key = key
+        request.valueSize = size
+        request.command = Self.readValue
+        return send(request)?.value
+    }
+
+    /// The names are listed once; after that only the cores are read.
     private func prepare() {
-        guard let library = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW) else { return }
-        func symbol<T>(_ name: String, as type: T.Type) -> T? {
-            dlsym(library, name).map { unsafeBitCast($0, to: type) }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
+        guard service != 0 else { return }
+        defer { IOObjectRelease(service) }
+        guard IOServiceOpen(service, mach_task_self_, 0, &connection) == kIOReturnSuccess,
+              let count = value(of: Self.code("#KEY"), size: 4)?.byteSwapped else { return }
+        sensors = (0..<min(count, 10_000)).compactMap { index in
+            var request = Message()
+            request.command = Self.keyAtIndex
+            request.index = index
+            guard let key = send(request)?.key, Self.isCore(key) else { return nil }
+            request = Message()
+            request.command = Self.readInfo
+            request.key = key
+            guard let info = send(request), info.valueType == Self.code("flt "), info.valueSize == 4 else { return nil }
+            return key
         }
-        guard let create = symbol("IOHIDEventSystemClientCreate", as: Create.self),
-              let match = symbol("IOHIDEventSystemClientSetMatching", as: Match.self),
-              let copyServices = symbol("IOHIDEventSystemClientCopyServices", as: Services.self),
-              let copyProperty = symbol("IOHIDServiceClientCopyProperty", as: Property.self),
-              let event = symbol("IOHIDServiceClientCopyEvent", as: Event.self),
-              let value = symbol("IOHIDEventGetFloatValue", as: Value.self),
-              let client = create(kCFAllocatorDefault)?.takeRetainedValue() else { return }
-        // Apple's vendor page, temperature sensors.
-        _ = match(client, ["PrimaryUsagePage": 0xff00, "PrimaryUsage": 5] as CFDictionary)
-        let services = copyServices(client)?.takeRetainedValue() as [AnyObject]? ?? []
-        sensors = services.filter {
-            (copyProperty($0, "Product" as CFString)?.takeRetainedValue() as? String)?.contains("tdie") == true
-        }
-        self.client = client
-        copyEvent = event
-        floatValue = value
     }
 }
