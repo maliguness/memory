@@ -37,8 +37,6 @@ struct ProcessRecord {
             && path?.localizedCaseInsensitiveContains("/MATLAB") == true
     }
 
-    var isBundled: Bool { path?.contains(".app/") == true }
-
     var startedAt: Date {
         Date(timeIntervalSince1970: Double(identity.startSeconds) + Double(identity.startMicros) / 1_000_000)
     }

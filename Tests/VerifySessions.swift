@@ -147,9 +147,8 @@ extension Verify {
                     && session(201).memory.confidence == .verified && session(700).memory.confidence == .likely,
                   "the session comes first, and an unrecorded one is less sure of its memory")
         // A daemon that others may use outlives the session macOS names for it, so it is not counted in it.
-        let loose = snapshot.detached(from: identity(201)) + snapshot.detached(from: identity(301))
-        try check(pids(loose) == [800, 801] && loose.map(\.link) == [.responsible, .remembered]
-                    && loose.allSatisfy { $0.link.confidence == .likely },
+        let loose = [201, 301].flatMap { pid in snapshot.detached.filter { $0.session == identity(pid) } }
+        try check(pids(loose) == [800, 801] && loose.map(\.link) == [.responsible, .remembered],
                   "an orphan is detached, with the session it came from where that can be told")
         try check(pids(snapshot.shared) == [100, 101, 102, 804, 805]
                     && pids(snapshot.detached) == [800, 801, 802, 803]

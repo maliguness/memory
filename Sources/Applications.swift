@@ -104,21 +104,6 @@ struct ApplicationSample {
     let parallels: ParallelsStatus
     let parallelsCheckedAt: ContinuousClock.Instant?
 
-    struct Suggestion: Identifiable {
-        let target: QuitTarget
-        let recommendation: Recommendation
-        let bytes: UInt64
-        var id: ProcessIdentity { target.identity }
-    }
-
-    var suggestions: [Suggestion] {
-        // Both the label and the button are backed by the same PID-bound target.
-        allProcesses.compactMap { row in
-            guard row.recommendation.kind == .candidate, let target = row.target else { return nil }
-            return Suggestion(target: target, recommendation: row.recommendation, bytes: row.record.counters?.footprint ?? 0)
-        }
-    }
-
     static func collect(apps: [WorkspaceApp], frontmost: ForegroundKey?, heldForeground: ForegroundKey?,
                         lastForeground: [ForegroundKey: Date], protectedIDs: Set<String>,
                         previous: Self?, records: [pid_t: ProcessRecord]? = nil) -> Self {

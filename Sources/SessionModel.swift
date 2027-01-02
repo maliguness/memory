@@ -60,13 +60,6 @@ enum SessionLink {
     /// Parent chain, the session's launch wrapper, macOS's responsible process, a parent seen
     /// earlier, or the place the executable is in.
     case tree, wrapper, responsible, remembered, bundle
-
-    var confidence: Confidence {
-        switch self {
-        case .tree, .wrapper, .bundle: .verified
-        case .responsible, .remembered: .likely
-        }
-    }
 }
 
 struct SessionMember {
@@ -145,8 +138,6 @@ struct SessionSnapshot {
     let shared: [SessionMember]
     /// Started under a session and no longer under it: its parent exited, or the session did.
     let detached: [SessionMember]
-
-    func detached(from session: ProcessIdentity) -> [SessionMember] { detached.filter { $0.session == session } }
 
     /// Sessions quitting the Claude application would interrupt, as far as they are seen at work.
     var activeDesktopSessions: Int {

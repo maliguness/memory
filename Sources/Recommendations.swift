@@ -2,14 +2,6 @@ import Foundation
 
 enum RecommendationKind {
     case candidate, caution, protected
-
-    var title: String {
-        switch self {
-        case .candidate: "Kapatma adayı"
-        case .caution: "Dikkat"
-        case .protected: "Korunuyor"
-        }
-    }
 }
 
 struct Recommendation {

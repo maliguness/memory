@@ -188,16 +188,6 @@ final class IdentityEngine: @unchecked Sendable {
         return info
     }
 
-    /// Display titles. A port is added only where it tells apart processes that would read the same.
-    func titles() -> [ProcessIdentity: String] {
-        let all = locked { entries.map { ($0.key, current($0.value.info, $0.key)) } }
-        let counts = all.reduce(into: [String: Int]()) { $0[$1.1.title, default: 0] += 1 }
-        return Dictionary(uniqueKeysWithValues: all.map { identity, info in
-            guard counts[info.title, default: 0] > 1, let port = info.ports.first else { return (identity, info.title) }
-            return (identity, info.title + " (port \(port))")
-        })
-    }
-
     /// Read only when the user asks for a process's detail. nil when it could not be read.
     func openFiles(of identity: ProcessIdentity) -> OpenFiles? {
         guard environment.identity(identity.pid) == identity, let files = Descriptors.list(identity.pid),

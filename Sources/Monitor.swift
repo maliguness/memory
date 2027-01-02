@@ -1,22 +1,21 @@
 import AppKit
-import Combine
 import ServiceManagement
 
 @MainActor
-final class Monitor: ObservableObject {
-    @Published private(set) var memory: SystemMemory? { didSet { panel.memory = memory } }
-    @Published private(set) var applications: ApplicationSample? {
+final class Monitor {
+    private(set) var memory: SystemMemory? { didSet { panel.memory = memory } }
+    private(set) var applications: ApplicationSample? {
         didSet { if applications == nil { panel.data = nil; panel.openApps = [] } }
     }
-    @Published private(set) var interval: Int { didSet { panel.interval = interval } }
-    @Published private(set) var protectedApps: [String: String] { didSet { panel.protectedApps = protectedApps } }
-    @Published private(set) var loginStatus: SMAppService.Status = .notRegistered {
+    private(set) var interval: Int { didSet { panel.interval = interval } }
+    private(set) var protectedApps: [String: String] { didSet { panel.protectedApps = protectedApps } }
+    private(set) var loginStatus: SMAppService.Status = .notRegistered {
         didSet { panel.loginStatus = loginStatus }
     }
-    @Published private(set) var loginError: String? { didSet { panel.loginError = loginError } }
-    @Published private(set) var quitMessage: String?
-    @Published private(set) var quitting: ProcessIdentity?
-    @Published private(set) var forceTarget: QuitTarget?
+    private(set) var loginError: String? { didSet { panel.loginError = loginError } }
+    private(set) var quitMessage: String?
+    private(set) var quitting: ProcessIdentity?
+    private(set) var forceTarget: QuitTarget?
 
     var isQuitting: Bool { quitting != nil }
     private var quitEnded: ContinuousClock.Instant?
@@ -232,11 +231,6 @@ final class Monitor: ObservableObject {
         refresh()
     }
 
-    func protect(_ app: WorkspaceApp) {
-        protectedApps[app.bundleID] = app.name
-        saveProtection()
-    }
-
     func unprotect(_ bundleID: String) {
         protectedApps.removeValue(forKey: bundleID)
         saveProtection()
@@ -344,7 +338,6 @@ final class Monitor: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
-
 
     /// Every sample passes here: what is in front goes into the history scoring reads, and a break in
     /// watching, told from two clocks rather than a notification, restarts the unused time.

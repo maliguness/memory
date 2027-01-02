@@ -143,9 +143,6 @@ struct ProcessIdentityInfo {
     var evidence: EvidenceKind = []
 
     var purpose: Claim<String> { Claim(kind.purpose, kind == .unknown ? .unknown : taskName.confidence) }
-    var impact: Claim<String> { Claim(kind.impact, kind == .unknown ? .unknown : taskName.confidence) }
-
-    var title: String { project.map { taskName.value + " · " + $0.value } ?? taskName.value }
 
     static func unidentified(_ family: ProcessFamily = .other, name: String = "Belirlenemeyen görev") -> Self {
         Self(family: family, kind: .unknown, taskName: Claim(name, .unknown))

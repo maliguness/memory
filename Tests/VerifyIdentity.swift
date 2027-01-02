@@ -257,8 +257,8 @@ extension Verify {
         try check(info(502).kind == .webServer && info(502).ports == [5173], "a listening script is a probable server")
         try task(503, "Web sunucusu", .likely, "a port alone only suggests a server")
         try task(507, "Node.js işlemi", .unknown, "a UDP port and no command line leave the task unknown")
-        try check(info(507).impact.value == "Etkisi bilinmiyor, bağlı oturum etkilenebilir."
-                    && info(507).impact.confidence == .unknown && info(507).purpose.confidence == .unknown,
+        try check(info(507).kind.impact == "Etkisi bilinmiyor, bağlı oturum etkilenebilir."
+                    && info(507).purpose.confidence == .unknown,
                   "an unidentified task states that its impact is unknown")
         try task(504, "Jupyter çekirdeği", .verified, "ipykernel is a Jupyter kernel")
         try task(505, "Python betiği: train.py", .likely, "a Python script name is probable")
@@ -278,21 +278,11 @@ extension Verify {
         try task(607, "Codex", .verified, "Codex is known by its executable")
         try check(Planted.survivors(in: engine).isEmpty,
                   "no planted secret is held by the engine, its caches or its answers")
-        try check(Planted.survivors(in: records.map { engine.info(for: $0.identity)! }).isEmpty
-                    && Planted.survivors(in: engine.titles()).isEmpty
-                    && !engine.titles().values.contains { $0.contains("private-name") },
+        let shown = records.map { engine.info(for: $0.identity)! }
+        try check(Planted.survivors(in: shown).isEmpty && !shown.contains {
+                        $0.taskName.value.contains("private-name") || $0.project?.value.contains("private-name") == true
+                    },
                   "no planted secret appears in any shown text")
-
-        f.ports = [502: [ListeningPort(proto: .tcp, port: 5173)], 503: [ListeningPort(proto: .tcp, port: 3000)],
-                   101: [ListeningPort(proto: .tcp, port: 7000)]]
-        try check(!engine.titles().values.contains { $0.contains("port ") },
-                  "a port is not shown where titles already differ")
-        f.ports[507] = [ListeningPort(proto: .tcp, port: 3001)]
-        let titles = engine.titles()
-        try check(titles[records.first { $0.identity.pid == 503 }!.identity] == "Web sunucusu (port 3000)"
-                    && titles[records.first { $0.identity.pid == 507 }!.identity] == "Web sunucusu (port 3001)"
-                    && titles.values.filter { $0.contains("port ") }.count == 2,
-                  "ports tell apart two servers that would read the same")
     }
 
     static func identityCacheTests() throws {
@@ -767,7 +757,7 @@ extension Verify {
         engine.observe([record])
         let info = engine.info(for: record.identity)
         try check(info?.taskName.value == "Python betiği: wait.py" && info?.project?.value == "live",
-                  "a real child is identified from its command line and directory (\(info?.title ?? "none"))")
+                  "a real child is identified from its command line and directory (\(info?.taskName.value ?? "none"))")
         try check(Planted.survivors(in: engine).isEmpty, "a real child's secrets do not survive identification")
         let open = engine.openFiles(of: record.identity)
         try check(open.map { $0.files + $0.connections + $0.channels + $0.other > 0 } == true,

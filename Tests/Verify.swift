@@ -1061,7 +1061,6 @@ struct Verify {
         print("COVERAGE kernel=\(records.count) view=\(visible.count) sameUIDPS=\(psPIDs.count) stableMissing=\(missingLive.count)")
         print("COVERAGE_BACKGROUND manual=\(compared.background.filter { $0.target != nil }.count)")
         print("COVERAGE_CLAUDE_CHILDREN manual=\(compared.rows.filter { $0.app.name == "Claude" }.flatMap(\.tree).filter { $0.depth > 0 && $0.target != nil }.count)")
-        for suggestion in compared.suggestions { print("SUGGESTION \(suggestion.target.label)") }
         print("DISCOVERY tracked=\(rows.count) background=\(sample.background.count)")
         for role in [ProcessRole.matlab, .matlabEngine, .claude, .codex, .chatGPT, .python, .node, .mcp, .shell] {
             let matching = rows.filter { $0.context.role == role }
@@ -1074,7 +1073,7 @@ struct Verify {
         }
         for row in sample.rows where row.app.bundleID.lowercased() == "com.google.chrome"
             || Policy.isChatGPT(row.app.bundleID, name: row.app.name, path: row.app.bundlePath) {
-            print("APP \(row.app.name) activationProhibited=\(row.app.prohibited) primary=\(row.app.isPrimaryApplication) recommendation=\(row.recommendation.kind.title)")
+            print("APP \(row.app.name) activationProhibited=\(row.app.prohibited) primary=\(row.app.isPrimaryApplication) recommendation=\(row.recommendation.kind)")
         }
     }
 

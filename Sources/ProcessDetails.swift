@@ -14,8 +14,6 @@ enum ProcessRole: String {
     case helper = "Yardımcı"
     case other = "Süreç"
 
-    var isProtectedFamily: Bool { self == .codex || self == .chatGPT }
-
     static func identify(_ record: ProcessRecord, arguments: [String]) -> Self {
         let executable = record.executableName.lowercased()
         let name = record.name.lowercased()
